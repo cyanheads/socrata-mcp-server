@@ -5,12 +5,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { AssetTypeSchema } from '@/mcp-server/asset-type-schema.js';
 import { DatasetIdSchema } from '@/mcp-server/dataset-id-schema.js';
+import { DatasetMetadataSchema, datasetMetadata } from '@/mcp-server/dataset-metadata.js';
 import {
   escapeTableCell,
+  fencedJson,
   inlineUpstream,
   upstreamBlockquote,
 } from '@/mcp-server/tools/upstream-text.js';
@@ -20,7 +21,7 @@ import type { DatasetMetadata } from '@/services/socrata/types.js';
 export const getDataset = tool('socrata_get_dataset', {
   title: 'Get Dataset Schema',
   description:
-    "Fetch full metadata and column schema for a Socrata dataset by ID. Returns field names, data types, descriptions, row count, and licensing. Always call this before writing a socrata_query_dataset — the column types determine correct WHERE clause syntax: Number columns accept bare literals (year=2023) while Text columns require single-quoted strings (year='2023').",
+    "Fetch column schema, descriptions, row count, licensing, attribution and portal metadata for a Socrata dataset by ID. Call before socrata_query_dataset. In WHERE, compare number with a bare literal (year=2023), text with a single-quoted string (year='2023'), and calendar_date or floating_timestamp with a single-quoted ISO date (date >= '2026-10-01').",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     domain: z
@@ -33,59 +34,7 @@ export const getDataset = tool('socrata_get_dataset', {
       'Four-by-four dataset ID matching pattern like kzjm-xkqj. IDs are portal-scoped: take it from socrata_find_datasets together with that result’s domain.',
     ),
   }),
-  output: z.object({
-    dataset_id: z
-      .string()
-      .describe('Four-by-four dataset ID, as requested. Query the dataset with this ID.'),
-    canonical_dataset_id: z
-      .string()
-      .optional()
-      .describe(
-        "The portal record's own ID, present only when the requested ID is an alias for it. The columns describe the requested ID's rows, which can differ from this ID's.",
-      ),
-    domain: z.string().describe('Portal domain hosting this dataset.'),
-    name: z.string().describe('Dataset display name.'),
-    asset_type: AssetTypeSchema,
-    description: z.string().optional().describe('Dataset description when available.'),
-    category: z.string().optional().describe('Domain category when available.'),
-    tags: z.array(z.string()).describe('Associated tags.'),
-    row_count: z
-      .number()
-      .optional()
-      .describe('Approximate row count when available. See row_count_source for provenance.'),
-    row_count_source: z
-      .enum(['top_level_cached_contents', 'column_cached_contents'])
-      .optional()
-      .describe(
-        "How row_count was obtained: 'top_level_cached_contents' — reported directly by the portal's views metadata; 'column_cached_contents' — derived as the maximum per-column cached count when the top-level value is absent. Absent when row_count is absent.",
-      ),
-    data_updated_at: z
-      .string()
-      .optional()
-      .describe('ISO 8601 timestamp of last data update when available.'),
-    license: z.string().optional().describe('License name when available.'),
-    columns: z
-      .array(
-        z
-          .object({
-            field_name: z.string().describe('Column field name as used in SoQL queries.'),
-            data_type: z
-              .string()
-              .describe(
-                'Socrata data type (e.g. Number, Text, Calendar date). Determines WHERE clause quoting: Number → bare literal, Text → single-quoted string.',
-              ),
-            description: z.string().optional().describe('Column description when available.'),
-            non_null_count: z
-              .number()
-              .optional()
-              .describe('Non-null row count for this column when available.'),
-          })
-          .describe('A single column in the dataset schema.'),
-      )
-      .describe(
-        'Column schema. Computed region columns (:@computed_region_*) are excluded to reduce noise.',
-      ),
-  }),
+  output: DatasetMetadataSchema,
 
   errors: [
     {
@@ -165,26 +114,7 @@ export const getDataset = tool('socrata_get_dataset', {
       throw err;
     }
 
-    return {
-      dataset_id: meta.datasetId,
-      ...(meta.canonicalDatasetId ? { canonical_dataset_id: meta.canonicalDatasetId } : {}),
-      domain: meta.domain,
-      name: meta.name,
-      ...(meta.assetType ? { asset_type: meta.assetType } : {}),
-      ...(meta.description ? { description: meta.description } : {}),
-      ...(meta.category ? { category: meta.category } : {}),
-      tags: meta.tags,
-      ...(meta.rowCount != null ? { row_count: meta.rowCount } : {}),
-      ...(meta.rowCountSource ? { row_count_source: meta.rowCountSource } : {}),
-      ...(meta.dataUpdatedAt ? { data_updated_at: meta.dataUpdatedAt } : {}),
-      ...(meta.license ? { license: meta.license } : {}),
-      columns: meta.columns.map((c) => ({
-        field_name: c.fieldName,
-        data_type: c.dataType,
-        ...(c.description ? { description: c.description } : {}),
-        ...(c.nonNullCount != null ? { non_null_count: c.nonNullCount } : {}),
-      })),
-    };
+    return datasetMetadata(meta);
   },
 
   format: (result) => {
@@ -209,6 +139,17 @@ export const getDataset = tool('socrata_get_dataset', {
     }
     if (result.data_updated_at) lines.push(`**Last updated:** ${result.data_updated_at}`);
     if (result.license) lines.push(`**License:** ${escapeMarkdownInline(result.license)}`);
+    const { attribution, attribution_link, custom_metadata } = result;
+    if (attribution || custom_metadata) {
+      lines.push(
+        '',
+        '**Portal metadata:**',
+        ...fencedJson(JSON.stringify({ attribution, custom_metadata }, null, 2)),
+      );
+    }
+    if (attribution_link) {
+      lines.push('', `**Portal attribution link:** ${markdownLink('Source', attribution_link)}`);
+    }
     if (result.description) {
       lines.push('');
       lines.push(...upstreamBlockquote('Upstream dataset description', result.description));

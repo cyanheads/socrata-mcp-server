@@ -12,7 +12,7 @@ import {
   timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { httpErrorFromResponse, isRecord, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { referencedColumns, similarColumns } from './soql-columns.js';
 import type {
@@ -267,6 +267,22 @@ function parseFieldTypes(headers: Headers): Map<string, string> | undefined {
 /** A string with non-whitespace content, else undefined — an optional upstream label. */
 function nonBlankString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+/** Portal labels are identifiers. New York publishes both "See Also" and "See Also ". */
+function customFields(metadata: unknown): DatasetMetadata['customMetadata'] {
+  if (!isRecord(metadata) || !isRecord(metadata.custom_fields)) return;
+  const groups: Record<string, Record<string, string>> = Object.create(null);
+  for (const [group, fields] of Object.entries(metadata.custom_fields)) {
+    if (!isRecord(fields)) continue;
+    const entries: Record<string, string> = Object.create(null);
+    for (const [label, raw] of Object.entries(fields)) {
+      const value = nonBlankString(raw);
+      if (value) entries[label] = value;
+    }
+    if (Object.keys(entries).length) groups[group] = entries;
+  }
+  return Object.keys(groups).length ? groups : undefined;
 }
 
 /**
@@ -1187,6 +1203,9 @@ export class SocrataService {
 
     const { rowCount, rowCountSource } = deriveRowCount(raw, rawColumns);
     const assetType = nonBlankString(raw.assetType);
+    const attribution = nonBlankString(raw.attribution);
+    const attributionLink = nonBlankString(raw.attributionLink);
+    const customMetadata = customFields(raw.metadata);
 
     return {
       datasetId,
@@ -1194,6 +1213,9 @@ export class SocrataService {
       ...(raw.id !== datasetId ? { canonicalDatasetId: String(raw.id) } : {}),
       domain: host,
       name: String(raw.name ?? ''),
+      ...(attribution ? { attribution } : {}),
+      ...(attributionLink ? { attributionLink } : {}),
+      ...(customMetadata ? { customMetadata } : {}),
       ...(assetType ? { assetType } : {}),
       ...(raw.description ? { description: String(raw.description) } : {}),
       ...(raw.category ? { category: String(raw.category) } : {}),

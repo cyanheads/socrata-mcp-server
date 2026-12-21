@@ -30,6 +30,82 @@ beforeEach(() => {
 });
 
 describe('getDataset', () => {
+  it('preserves portal data as labeled JSON, with only the attribution URL active', async () => {
+    const customMetadata = {
+      'Additional Resources': { 'See Also': 'A', 'See Also ': ' B ' },
+      ['__proto__']: { constructor: 'saved', ['__proto__']: 'value' },
+      constructor: { '```\n# Heading': '[go](https://example.org)' },
+    };
+    const attribution = 'City\n# Heading';
+    mockGetDataset.mockResolvedValue({
+      datasetId: '85ca-t3if',
+      domain: 'data.cityofchicago.org',
+      name: 'Chicago',
+      tags: [],
+      columns: [],
+      attribution,
+      attributionLink: 'http://www.chicago.gov',
+      customMetadata,
+    });
+    const result = await runToolContract(getDataset, { dataset_id: '85ca-t3if' });
+    expect(result.structuredContent).toHaveProperty('custom_metadata', customMetadata);
+    expect(result.structuredContent).toHaveProperty('attribution', attribution);
+    expect(result.structuredContent).toHaveProperty('attribution_link', 'http://www.chicago.gov');
+    expect(contentText(result)).toContain('**Portal metadata:**');
+    const tokens = new MarkdownIt().parse(contentText(result), {});
+    expect(tokens.filter((t) => t.type === 'fence').map((t) => JSON.parse(t.content))).toEqual([
+      { attribution, custom_metadata: customMetadata },
+    ]);
+    expect(
+      tokens
+        .flatMap((t) => t.children ?? [])
+        .filter((t) => t.type === 'link_open')
+        .map((t) => t.attrGet('href')),
+    ).toEqual(['http://www.chicago.gov']);
+  });
+
+  it('keeps a non-web attribution link inert even when supplied alone', async () => {
+    const attributionLink = 'javascript:alert(1)\n# Heading';
+    mockGetDataset.mockResolvedValue({
+      datasetId: '85ca-t3if',
+      domain: 'data.cityofchicago.org',
+      name: 'Chicago',
+      tags: [],
+      columns: [],
+      attributionLink,
+    });
+    const result = await runToolContract(getDataset, { dataset_id: '85ca-t3if' });
+    expect(result.structuredContent).toHaveProperty('attribution_link', attributionLink);
+    const html = new MarkdownIt().render(contentText(result));
+    expect(html).toContain('javascript:alert(1)');
+    expect(html).not.toContain('<a ');
+    expect(html).not.toContain('<h1');
+  });
+
+  it.each([null, [], 'string', { group: [] }, { group: { field: 42 } }])(
+    'rejects invalid custom metadata in the shared schema: %j',
+    (payload) => {
+      expect(getDataset.output.shape.custom_metadata.safeParse(payload).success).toBe(false);
+    },
+  );
+
+  it('describes comparisons with the type names returned by views', () => {
+    for (const description of [
+      getDataset.description,
+      getDataset.output.shape.columns.element.shape.data_type.description,
+    ]) {
+      for (const term of [
+        'number',
+        'text',
+        'calendar_date',
+        'floating_timestamp',
+        "'2026-10-01'",
+      ]) {
+        expect(description).toContain(term);
+      }
+    }
+  });
+
   it('rejects a malformed dataset ID at input validation, naming the four-by-four form', () => {
     const parsed = getDataset.input.safeParse({ dataset_id: 'not-valid-id' });
 

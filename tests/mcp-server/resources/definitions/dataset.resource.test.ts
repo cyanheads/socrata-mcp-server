@@ -36,6 +36,8 @@ describe('datasetResource', () => {
         rowCount: 200000,
         dataUpdatedAt: '2024-01-15T00:00:00.000Z',
         license: 'Public Domain',
+        attribution: 'City',
+        customMetadata: { Temporal: { 'Posting Frequency': 'Daily' } },
         columns: [
           { fieldName: 'incident_type', dataType: 'Text', description: 'Type of incident' },
           { fieldName: 'report_date', dataType: 'Calendar date' },
@@ -56,6 +58,11 @@ describe('datasetResource', () => {
       expect(result.tags).toEqual(['911', 'emergency']);
       expect(result.row_count).toBe(200000);
       expect(result.license).toBe('Public Domain');
+      expect(datasetResource.output!.parse(result)).toMatchObject({
+        attribution: 'City',
+        custom_metadata: { Temporal: { 'Posting Frequency': 'Daily' } },
+      });
+      expect(result).not.toHaveProperty('attribution_link');
       expect(Array.isArray(result.columns)).toBe(true);
       expect(result.columns).toHaveLength(2);
       expect(result.columns[0]!).toMatchObject({

@@ -36,6 +36,9 @@ export type DatasetMetadata = {
   rowCountSource?: RowCountSource;
   dataUpdatedAt?: string;
   license?: string;
+  attribution?: string;
+  attributionLink?: string;
+  customMetadata?: Record<string, Record<string, string>>;
   columns: DatasetColumn[];
 };
 

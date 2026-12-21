@@ -1640,7 +1640,7 @@ describe('SocrataService.listPortals portal-count cache', () => {
   });
 });
 
-describe('SocrataService.getDataset row-count derivation', () => {
+describe('SocrataService.getDataset views metadata', () => {
   let fetchSpy: MockInstance<typeof fetch>;
   const svc = new SocrataService();
 
@@ -1652,6 +1652,74 @@ describe('SocrataService.getDataset row-count derivation', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
+  });
+
+  it('keeps exact portal labels while skipping malformed groups and fields', async () => {
+    fetchSpy.mockResolvedValue(
+      jsonResponse(
+        {
+          id: 'd6yy-54nr',
+          attribution: ' NY ',
+          attributionLink: 'http://nylottery.ny.gov',
+          metadata: {
+            custom_fields: {
+              'Additional Resources': {
+                'See Also': 'A',
+                'See Also ': ' B ',
+                number: 4,
+                blank: ' ',
+                list: ['a'],
+              },
+              ['__proto__']: { constructor: 'saved' },
+              Empty: {},
+              broken: false,
+              array: ['a'],
+              missing: null,
+            },
+          },
+        },
+        200,
+        'OK',
+      ),
+    );
+    const meta = await svc.getDataset('data.ny.gov', 'd6yy-54nr', createMockContext());
+    expect(meta.attribution).toBe(' NY ');
+    expect(meta.attributionLink).toBe('http://nylottery.ny.gov');
+    expect(meta.customMetadata).toEqual({
+      'Additional Resources': { 'See Also': 'A', 'See Also ': ' B ' },
+      ['__proto__']: { constructor: 'saved' },
+    });
+  });
+
+  it('omits empty publisher fields and cached values, retaining the column type and non-null count', async () => {
+    fetchSpy.mockResolvedValue(
+      jsonResponse(
+        {
+          id: 'ijzp-q8t2',
+          attribution: '  ',
+          attributionLink: null,
+          metadata: { custom_fields: { Empty: { label: ' ', nested: {}, value: null }, list: [] } },
+          columns: [
+            {
+              fieldName: 'date',
+              dataTypeName: 'calendar_date',
+              cachedContents: { non_null: '3', top: [{ item: 'old' }] },
+            },
+          ],
+        },
+        200,
+        'OK',
+      ),
+    );
+    expect(
+      await svc.getDataset('data.cityofchicago.org', 'ijzp-q8t2', createMockContext()),
+    ).toEqual({
+      datasetId: 'ijzp-q8t2',
+      domain: 'data.cityofchicago.org',
+      name: '',
+      tags: [],
+      columns: [{ fieldName: 'date', dataType: 'calendar_date', nonNullCount: 3 }],
+    });
   });
 
   it('derives row_count from column cachedContents when the top-level key is absent (live Chicago shape)', async () => {
