@@ -15,6 +15,9 @@
 /changelog/
 /coverage/
 /.cache/
+/.vitest/
+/node_modules/.vitest-cache/
+/.tsbuildinfo*
 /.github/
 /.vscode/
 /.claude-plugin/
