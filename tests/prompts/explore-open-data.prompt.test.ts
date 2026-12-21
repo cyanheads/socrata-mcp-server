@@ -27,7 +27,25 @@ describe('exploreOpenData prompt', () => {
     expect(text).toContain('socrata_find_datasets');
     expect(text).toContain('socrata_get_dataset');
     expect(text).toContain('socrata_query_dataset');
+    expect(text).toContain('field_name');
+    expect(text).toContain('bare literals');
+    expect(text).toContain('single-quoted strings');
+    expect(text).not.toContain('Portal:');
+    expect(text).not.toContain('Geography:');
   });
+
+  it.each([{}, { portal: 'data.cityofnewyork.us', geography: 'Queens' }])(
+    'separates workflow steps and explains date filters and coverage with %o',
+    async (scope) => {
+      const text = await generatePromptText({ topic: 'inspections', ...scope });
+      expect(text).toContain("inspection_date >= '2026-10-01'");
+      expect(text).toContain('calendar_date');
+      expect(text).toContain('custom_metadata');
+      expect(text).toContain('attribution');
+      expect(text.match(/\n\n\*\*Step /g)).toHaveLength(6);
+      expect(text).not.toContain('\n\n\n');
+    },
+  );
 
   it('includes the portal domain in the message when provided', async () => {
     const text = await generatePromptText({

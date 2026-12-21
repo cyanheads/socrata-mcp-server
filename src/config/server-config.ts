@@ -70,12 +70,9 @@ export function activeServerConfig(): ServerConfig {
 }
 
 /**
- * Loads the working directory's `.env` into `process.env`, never overriding a
- * variable already set, for a read made before createApp(): Bun loads `.env` at
- * startup, but under Node the framework loads it only inside createApp().
- * Every failure is left to createApp(), which loads the file again and reports
- * any failure but a missing file in its startup banner. Node reports an
- * unreadable file as missing, so under Node the server starts without it.
+ * The drop gate and canvas default read process.env before createApp() or
+ * parseEnvConfig() can load .env under Node. Existing variables win. Leave
+ * load failures to createApp() so an unreadable file gets the startup banner.
  */
 export function preloadEnvFile(): void {
   try {

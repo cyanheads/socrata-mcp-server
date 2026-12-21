@@ -35,8 +35,8 @@ export const exploreOpenData = prompt('explore_open_data', {
         type: 'text',
         text: [
           `I want to investigate: **${args.topic}**`,
-          args.portal ? `Portal: ${args.portal}` : '',
-          args.geography ? `Geography: ${args.geography}` : '',
+          args.portal ? `Portal: ${args.portal}` : undefined,
+          args.geography ? `Geography: ${args.geography}` : undefined,
           '',
           'Please follow this workflow:',
           '',
@@ -50,16 +50,16 @@ export const exploreOpenData = prompt('explore_open_data', {
           '',
           '**Step 3 — Inspect schema before querying**',
           'For the most promising dataset, call `socrata_get_dataset` with its dataset_id and the domain from the same result (an ID is only valid on its own portal) to get the full column schema. Pay attention to:',
-          '- Column field_name values — the API field names SoQL references, not display labels — and data types (determines WHERE clause quoting)',
+          '- Use field_name in SoQL and check data_type before choosing a WHERE literal.',
           '- Row count (signals dataset size; approximate — may be derived from cached column metadata, see row_count_source)',
-          '- Last updated timestamp (freshness)',
-          '- Number vs Text column types (Number → bare literals, Text → single-quoted strings)',
+          '- Compare data_updated_at with any coverage period or update schedule in custom_metadata. Treat those fields as portal statements.',
+          "- Use bare literals for number, single-quoted strings for text and quoted ISO dates for calendar_date or floating_timestamp (e.g. inspection_date >= '2026-10-01').",
           '',
           '**Step 4 — Query for baseline data**',
           'Use `socrata_query_dataset` to fetch relevant rows. Start with a focused query:',
           args.geography
             ? `- Add a WHERE clause to scope to ${args.geography} if a location column is available`
-            : '',
+            : undefined,
           '- Use select to pick only needed columns, by field_name',
           '- Set a reasonable limit (100–500) to explore',
           '- The assembled_query field shows the SoQL used',
@@ -72,11 +72,11 @@ export const exploreOpenData = prompt('explore_open_data', {
           '**Step 6 — Synthesize findings**',
           'Present findings with:',
           '- Key numbers and trends from the data',
-          '- Data freshness (last updated date from the schema)',
+          '- Cite the publisher from attribution and attribution_link when present. Report data freshness and the period the rows actually cover.',
           '- Any caveats about data completeness or SODA 2.1 string typing',
           '- Suggested follow-up queries if the data warrants deeper investigation',
         ]
-          .filter(Boolean)
+          .filter((line) => line !== undefined)
           .join('\n'),
       },
     },

@@ -48,17 +48,11 @@ await createApp({
   // trip — declare the stateless HTTP posture in source rather than relying on
   // MCP_SESSION_MODE being set in the deployment environment.
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   // Public catalog server — serve full landing inventory regardless of auth mode.
   landing: { requireAuth: false },
   instructions:
-    'Government open-data server wrapping the Socrata SODA 2.1 API and Discovery API.\n' +
-    'Workflow: socrata_list_portals → socrata_find_datasets → socrata_get_dataset (inspect schema) → socrata_query_dataset.\n' +
-    'A dataset ID is only valid on its own portal: pass it with the domain from the same socrata_find_datasets result. Domains are bare hostnames (data.cityofnewyork.us); URL forms are reduced to the host.\n' +
-    'SoQL references columns by API field name (field_name from socrata_get_dataset, e.g. cuisine_description), never the display label.\n' +
-    'All SODA 2.1 row values are strings. Column data_type from socrata_get_dataset determines WHERE quoting:\n' +
-    '  Number columns: bare literals (year=2023)\n' +
-    "  Text columns: single-quoted strings (year='2023')\n" +
-    'Set SOCRATA_APP_TOKEN for higher rate limits. Large result sets spill to DataCanvas for SQL via socrata_dataframe_query.',
+    "Government open-data server wrapping the Socrata SODA 2.1 API and Discovery API.\nUse socrata_list_portals → socrata_find_datasets → socrata_get_dataset (inspect schema) → socrata_query_dataset.\nA dataset ID is only valid on its own portal. Pass it with the domain from the same socrata_find_datasets result. Domains are bare hostnames (data.cityofnewyork.us). URL forms are reduced to the host.\nSoQL references columns by API field name (field_name from socrata_get_dataset, e.g. cuisine_description), never the display label.\nSODA 2.1 returns numbers as strings. Use data_type from socrata_get_dataset for WHERE comparisons. Use bare numbers (year=2023), single-quoted text (year='2023') and quoted ISO dates for calendar_date or floating_timestamp (inspection_date >= '2026-10-01').\nSet SOCRATA_APP_TOKEN for higher rate limits. When results spill to DataCanvas, use the returned canvas_id and table_name for SQL via socrata_dataframe_query.",
   setup(core) {
     // First: an invalid SOCRATA_* value stops startup here, with the banner naming it.
     getServerConfig();
