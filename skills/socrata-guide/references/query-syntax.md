@@ -12,7 +12,9 @@ The examples below use illustrative fields `status` and `event_date` and a text 
 
 Supply clause expressions to the portal tool, without `SELECT`, `FROM`, or `GROUP BY` keywords. Supply a complete read-only `SELECT` statement to the dataframe tool. A SoQL expression copied into DuckDB, or SQL `CASE WHEN` copied into SoQL, is not a portable query.
 
-SODA scalar values arrive as strings even when their metadata type is numeric. Portal comparisons still use the column's declared type. On a staged table, inspect the actual DuckDB types: number fields normally become `DOUBLE`, while timestamps remain `VARCHAR`. Compare a staged timestamp using `CAST(event_date AS TIMESTAMP)`; this preserves a floating timestamp's wall-clock value rather than supplying a timezone the source did not provide.
+SODA returns numbers as strings. Portal comparisons still use the column's declared type. For a `calendar_date` field (reported as `floating_timestamp` in row headers), use a quoted ISO date such as `event_date >= '2026-10-01'`. Casting the field to text makes the comparison lexical. If several columns appear in a type mismatch, check each comparison against its field type.
+
+On a staged table, inspect the actual DuckDB types. Number fields normally become `DOUBLE`, while timestamps remain `VARCHAR`. Compare a staged timestamp with `CAST(event_date AS TIMESTAMP)` to keep the floating timestamp's wall-clock value.
 
 To restrict a local timestamp window, after checking the staged field and its values:
 

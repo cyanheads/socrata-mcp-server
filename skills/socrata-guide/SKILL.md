@@ -4,7 +4,7 @@ description: Investigate civic data with socrata_* tools, check dataset coverage
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.0.3"
+  version: "1.0.4"
 ---
 
 ## Scope
@@ -22,19 +22,21 @@ Keep the portal and dataset identity from a discovery result together through an
 - Before reporting a population total, distinguish approximate cached metadata counts, matching source rows, returned groups, and staged rows. A query's `total_count` counts what its rows count: matching source rows for a plain query, groups for a grouped query, distinct values for a distinct select. It is reported when more rows match than the response holds; a truncated response without one means the count failed, so more rows may match than it shows.
 - Before treating a canvas statistic as a whole-dataset statistic, establish that the staged copy covers the intended population. It starts at the query's offset and stops at 50,000 matching result rows. Prefer upstream SoQL aggregation when the population exceeds the copy or its coverage is unknown.
 - Before joining datasets, establish each table's record granularity, shared key meaning, time window, and units from metadata and observed values. Matching column names alone do not establish a valid join.
-- Before staging another query into an existing canvas, account for replacement: a spill under a table name the canvas already holds replaces that table, including when the filter or offset changes. The default name derives from the dataset ID and omits the portal, so another spill of the same dataset, or the same dataset ID from another portal, collides. The response reports a replacement and the earlier row count; read it before relying on a table. Give each extract its own `table_name` with the same `canvas_id`, or use separate canvases; these tools cannot join across canvases.
+- Before staging another query into an existing canvas, account for replacement: a spill under a table name the canvas already holds replaces that table, including when the filter or offset changes. The default name derives from the dataset ID and omits the portal, so another spill of the same dataset, or the same dataset ID from another portal, collides. The response reports a replacement and the earlier row count; read it before relying on a table. Give each extract its own `table_name` with the same `canvas_id`, or use separate canvases; these tools cannot join across canvases. Pick a name such as `crimes_2024` that SQL can reference. A DuckDB catalog name such as `pg_tables` prevents staging even when the portal returns rows.
 
 ## Workflows
 
 ### Totals, distributions, and trends
 
-Resolve the dataset's time and category fields before translating the question into a query. Check category values, then aggregate on the portal with SoQL. This computes over the matching source population instead of a limited local extract. A dataset's update timestamp describes its refresh, not proof that every event in the requested period is represented.
+Check `attribution` and `attribution_link` for the publisher. Look in `custom_metadata` for a suggested citation, update schedule and coverage period. Each portal chooses its own labels. A refresh date alone cannot establish coverage. Check the earliest and latest observations and look for gaps before reporting a trend.
+
+Resolve the dataset's time and category fields, check category values, then aggregate on the portal with SoQL to cover the matching population.
 
 For conditional totals, use SoQL's `case(condition, value, true, fallback)` form rather than SQL `CASE WHEN`. See [query syntax](references/query-syntax.md) before translating between engines.
 
 ### Local analysis and comparisons
 
-Results too large to return inline are staged as a DataCanvas table, and the response carries a `canvas_id`. Call `socrata_dataframe_describe` with it for the staged table and column names before writing SQL, then `socrata_dataframe_query` with a read-only query. Pass the same `canvas_id` back to stage further results beside the first; the tables expire with the canvas. For a quick look at a few rows, pass `stage: false`: the call returns the page alone and stages nothing, leaving any canvas you pass untouched.
+A successful spill returns a `canvas_id` and `table_name`. Call `socrata_dataframe_describe` with it for the staged table and column names before writing SQL, then `socrata_dataframe_query` with a read-only query. Pass the same `canvas_id` back to stage further results beside the first; the tables expire with the canvas. For a quick look at a few rows, pass `stage: false`: the call returns the page alone and stages nothing, leaving any canvas you pass untouched.
 
 Use that shared canvas for different datasets with distinct IDs after checking the join and coverage gates. Describe it after staging each dataset to confirm both tables remain. A successful inline response without a canvas token supplies no staged table to query.
 
