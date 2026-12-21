@@ -718,6 +718,69 @@ describe('socrata_query_dataset stage input (#69)', () => {
     vi.restoreAllMocks();
   });
 
+  it('gives a usable staging recipe only for multiple rows on a server with a canvas', async () => {
+    serveSoda(CRIMES, CRIME_HEADERS);
+    const args = { ...PEEK, table_name: 'PG_tables' };
+    const cases = [
+      [
+        await withoutCanvas(args),
+        'Nothing was staged as table "pg_tables": this server has no DataCanvas.',
+      ],
+      [
+        await runToolContract(queryDataset, { ...args, stage: false }),
+        'Nothing was staged: stage is false, so table_name "pg_tables" went unused.',
+      ],
+      [
+        await runToolContract(queryDataset, { ...args, offset: 145 }),
+        'Nothing was staged as table "pg_tables": no rows match past this page, and only a match that runs past the page is staged. Canvas SQL reserves "pg_tables" for the system catalog. Rerun with a limit below 5 and a different table_name such as crimes_2024 to stage these rows.',
+      ],
+      [
+        await runToolContract(queryDataset, { ...args, offset: 149 }),
+        'Nothing was staged as table "pg_tables": no rows match past this page, and only a match that runs past the page is staged.',
+      ],
+      [
+        await runToolContract(queryDataset, { ...args, offset: 145, table_name: 'events' }),
+        'Nothing was staged as table "events": no rows match past this page, and only a match that runs past the page is staged. Rerun with a limit below 5 to stage these rows.',
+      ],
+      [
+        await runToolContract(queryDataset, { ...args, offset: 150 }),
+        'The offset 150 is past the end of the 150 matching rows. Page with an offset below 150.',
+      ],
+    ] as const;
+    for (const [result, notice] of cases) {
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(notice) });
+      expect(contentText(result)).toContain(notice);
+    }
+    expect(stagingRequests()).toEqual([]);
+  });
+
+  it.each(['PG_Tables', 'duckdb_views', 'sqlite_master', 'information_schema', 'pg_catalog'])(
+    'keeps the page and skips acquisition and the staging request for %s (#76)',
+    async (table_name) => {
+      serveSoda(CRIMES, CRIME_HEADERS);
+      const acquire = vi.spyOn(canvas, 'acquire');
+      const result = await runToolContract(queryDataset, { ...PEEK, table_name, offset: 5 });
+      const notice = `Rows filled the limit — more rows may match (exact count in total_count). Nothing was staged because canvas SQL reserves "${table_name.toLowerCase()}" for the system catalog. Retry with a different table_name such as crimes_2024. Page with offset or raise limit (max 5000).`;
+      expect(result.structuredContent).toMatchObject({
+        rows: CRIMES.slice(5, 10),
+        row_count: 5,
+        total_count: 150,
+        truncated: true,
+        shown: 5,
+        cap: 5,
+        notice,
+      });
+      for (const key of ['canvas_id', 'canvas_row_count', 'table_name']) {
+        expect(result.structuredContent).not.toHaveProperty(key);
+      }
+      expect(contentText(result)).toContain(notice);
+      expect(contentText(result)).toContain('Total matching rows: 150');
+      expect(acquire).not.toHaveBeenCalled();
+      expect(stagingRequests()).toEqual([]);
+      expect(fetchMock.calls).toHaveLength(2);
+    },
+  );
+
   it('stages by default: one staging request, one canvas acquired, the staged-table notice', async () => {
     serveSoda(CRIMES, CRIME_HEADERS);
     const acquire = vi.spyOn(canvas, 'acquire');

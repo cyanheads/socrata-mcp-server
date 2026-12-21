@@ -5,11 +5,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import {
+  assertNoSystemCatalogs,
   assertValidIdentifier,
   CANVAS_IDENTIFIER_REGEX,
   CanvasIdSchema,
   type ColumnSchema,
   inferSchemaFromRows,
+  SQL_GATE_REASONS,
 } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
@@ -56,6 +58,19 @@ function canvasAcceptsTableName(name: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Apply the same SQL gate to a spill and to advice on how to trigger one. */
+function isCatalogName(name: string): boolean {
+  try {
+    assertNoSystemCatalogs(name);
+    return false;
+  } catch (err) {
+    if (err instanceof McpError && err.data?.reason === SQL_GATE_REASONS.systemCatalogAccess) {
+      return true;
+    }
+    throw err;
   }
 }
 
@@ -117,28 +132,45 @@ const OR_LIST = new Intl.ListFormat('en', { type: 'disjunction' });
 const TYPE_RULES =
   "Text columns need single-quoted strings (year='2020'), and a quoted value matches only as stored; Number columns use bare literals (year=2020).";
 
-/**
- * The type-mismatch recovery: the columns the query references and their
- * types when the service read them, the quoting rule, and the casts, written
- * on the first referenced column (else `col`).
- */
+const DATE_RULE =
+  "Compare calendar_date or floating_timestamp columns with single-quoted ISO dates such as '2026-10-01'.";
+const FIXED_RULE =
+  "For fixed_timestamp use a quoted timestamp with a time zone such as '2026-10-01T00:00:00Z'.";
+
+/** References are in header order. Only a single reference warrants a field-specific example. */
 function typeMismatchRecovery(referenced: readonly ReferencedColumn[]): Recovery {
   const named = referenced.map((c) => ({
     name: inlineUpstream(c.field_name, 80),
     type: inlineUpstream(c.type, 40),
   }));
-  const castOn = named[0]?.name ?? 'col';
-  // A cast to the column's own type repeats the mismatch, so it is left out.
-  const casts = CAST_TYPES.filter((type) => type !== referenced[0]?.type).map(
-    (type) => `${castOn}::${type}`,
-  );
   const lead =
     named.length > 0
       ? `The query names ${AND_LIST.format(named.map((c) => `${c.name} (${c.type})`))}.`
       : 'An operator or function got a value of the wrong type. Check data_type with socrata_get_dataset:';
+  const literals = named.map((c) => c.name);
+  const date = named.some((c) => c.type === 'calendar_date' || c.type === 'floating_timestamp');
+  const fixed = named.some((c) => c.type === 'fixed_timestamp');
+  if (named.length > 1) {
+    return {
+      hint: `${lead} Check each comparison or function argument. ${TYPE_RULES}${date ? ` ${DATE_RULE}` : ''}${fixed ? ` ${FIXED_RULE}` : ''}`,
+      literals,
+    };
+  }
+  const field = named[0];
+  if (field && (date || fixed)) {
+    const example = `${field.name} >= '${fixed ? '2026-10-01T00:00:00Z' : '2026-10-01'}'`;
+    return {
+      hint: `${lead} Compare against a single-quoted ISO ${fixed ? 'timestamp with a time zone' : 'date'}, e.g. ${example}.`,
+      literals: [...literals, example],
+    };
+  }
+  // A cast to the column's own type repeats the mismatch.
+  const casts = CAST_TYPES.filter((type) => type !== field?.type).map(
+    (type) => `${field?.name ?? 'col'}::${type}`,
+  );
   return {
-    hint: `${lead} ${TYPE_RULES} To use a column as another type, cast it: ${OR_LIST.format(casts)}.`,
-    literals: [...named.map((c) => c.name), ...casts],
+    hint: `${lead} ${TYPE_RULES}${field ? '' : ` ${DATE_RULE} ${FIXED_RULE}`} To use a column as another type, cast it: ${OR_LIST.format(casts)}.`,
+    literals: [...literals, ...casts],
   };
 }
 
@@ -210,8 +242,7 @@ function parentsRecovery(datasetId: string, data: Record<string, unknown>): Reco
 
 export const queryDataset = tool('socrata_query_dataset', {
   title: 'Query Dataset',
-  description:
-    'Execute a SoQL query against any dataset on any Socrata portal. Use the search parameter for quick full-text lookup, or combine select/where/group/having/order for full analytical control. Returns rows plus the assembled SoQL string so you can learn the pattern. Columns are referenced by API field name (field_name from socrata_get_dataset, e.g. cuisine_description), never the display label. All SODA 2.1 row values are strings even for numeric columns — check data_type from socrata_get_dataset to determine correct WHERE quoting: Number columns use bare literals (year=2023), Text columns use single-quoted strings (year=\'2023\'). To enumerate distinct values, use select="col, count(*) as n" with group="col" and order="n DESC". When the server has a canvas and more rows match past a full page, up to 50,000 matching rows spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.',
+  description: `Execute a SoQL query against a dataset on any Socrata portal. Use search for full-text lookup, or combine select/where/group/having/order. Returns rows and the assembled SoQL string. Use the API field name (field_name from socrata_get_dataset, e.g. cuisine_description), never the display label. SODA 2.1 sends numbers as strings, so check data_type for WHERE quoting. Number columns use bare literals (year=2023), Text columns use single-quoted strings (year='2023'). ${DATE_RULE} ${FIXED_RULE} To enumerate distinct values, use select="col, count(*) as n" with group="col" and order="n DESC". When the server has a canvas and more rows match past a full page, up to 50,000 matching rows spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     domain: z
@@ -239,7 +270,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       .string()
       .optional()
       .describe(
-        "SoQL WHERE clause over API field names (field_name from socrata_get_dataset). Check column data_type there first — Number columns: year=2023, Text columns: year='2023'; an unquoted text value is read as a column name. Operators: =, !=, >, <, LIKE, IN(...), BETWEEN, IS NULL, starts_with(), contains(), AND, OR, NOT.",
+        `SoQL WHERE clause over API field names (field_name from socrata_get_dataset). Check column data_type there first — Number columns: year=2023, Text columns: year='2023'. An unquoted text value is read as a column name. ${DATE_RULE} ${FIXED_RULE} Operators: =, !=, >, <, LIKE, IN(...), BETWEEN, IS NULL, starts_with(), contains(), AND, OR, NOT.`,
       ),
     group: z
       .string()
@@ -289,7 +320,7 @@ export const queryDataset = tool('socrata_query_dataset', {
           .optional(),
       )
       .describe(
-        'Name for the canvas table a spill stages: letters, digits, and underscores, starting with a letter or underscore, 63 characters at most; lowercased, and not a SQL keyword such as select or order. Defaults to a name derived from dataset_id (ijzp_q8t2_rows). A spill under a name the canvas already holds replaces that table, so give each extract its own name, with the same canvas_id, to keep several on one canvas.',
+        'Name for the canvas table a spill stages: letters, digits, and underscores, starting with a letter or underscore, 63 characters at most; lowercased, and not a SQL keyword such as select or order. System catalog names such as pg_tables or information_schema skip staging and return the page with a notice. Defaults to a name derived from dataset_id (ijzp_q8t2_rows). A spill under a name the canvas already holds replaces that table, so give each extract its own name, with the same canvas_id, to keep several on one canvas.',
       ),
     stage: z
       .boolean()
@@ -302,7 +333,7 @@ export const queryDataset = tool('socrata_query_dataset', {
     rows: z
       .array(z.record(z.string(), z.unknown()))
       .describe(
-        'Result rows. Scalar values are strings (SODA 2.1); geo/location columns return nested objects. Use column schema from socrata_get_dataset for type context.',
+        'Result rows. SODA 2.1 sends numbers as strings, checkboxes can be booleans, and geo/location columns return nested objects. Use column schema from socrata_get_dataset for type context.',
       ),
     row_count: z.number().describe('Rows returned in this response.'),
     total_count: z
@@ -532,12 +563,19 @@ export const queryDataset = tool('socrata_query_dataset', {
             ...(input.table_name ? [`table_name "${input.table_name}"`] : []),
           ]
         : [];
-    if (canvas && truncated && input.stage) {
+    const tableName =
+      input.table_name ??
+      `${/^[0-9]/.test(input.dataset_id) ? 't_' : ''}${input.dataset_id.replaceAll('-', '_')}_rows`;
+    const reserved =
+      canvas &&
+      input.stage &&
+      (truncated || (input.table_name && rowCount > 1)) &&
+      isCatalogName(tableName);
+    if (truncated && reserved) {
+      notStaged = `Nothing was staged because canvas SQL reserves "${tableName}" for the system catalog. Retry with a different table_name such as crimes_2024.`;
+    } else if (canvas && truncated && input.stage) {
       try {
         const instance = await canvas.acquire(input.canvas_id, ctx);
-        const tableName =
-          input.table_name ??
-          `${/^[0-9]/.test(input.dataset_id) ? 't_' : ''}${input.dataset_id.replaceAll('-', '_')}_rows`;
         // Stage the wider matching set, not just this page: one SODA request
         // up to the safety cap, bounded by what is left of the call's
         // deadline. The inline `rows` above stay bounded by the served limit; only
@@ -596,9 +634,13 @@ export const queryDataset = tool('socrata_query_dataset', {
     } else if (unused.length > 0 && rowCount > 0) {
       notStaged = `Nothing was staged: stage is false, so ${unused.join(' and ')} went unused.`;
     } else if (input.table_name && rowCount > 0) {
-      // A smaller limit makes the page stop short of the match, which stages it.
+      const advice = reserved
+        ? ` Canvas SQL reserves "${tableName}" for the system catalog. Rerun with a limit below ${rowCount} and a different table_name such as crimes_2024 to stage these rows.`
+        : rowCount > 1
+          ? ` Rerun with a limit below ${rowCount} to stage these rows.`
+          : '';
       notStaged = canvas
-        ? `Nothing was staged as table "${input.table_name}": no rows match past this page, and only a match that runs past the page is staged.${rowCount > 1 ? ` Rerun with a limit below ${rowCount} to stage these rows.` : ''}`
+        ? `Nothing was staged as table "${input.table_name}": no rows match past this page, and only a match that runs past the page is staged.${advice}`
         : `Nothing was staged as table "${input.table_name}": this server has no DataCanvas.`;
     }
 

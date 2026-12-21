@@ -655,6 +655,8 @@ describe('socrata_query_dataset soql_error recovery chosen per upstream code (#2
     expect(hint).toContain('a quoted value matches only as stored');
     expect(hint).toContain('bare literals (year=2020)');
     expect(hint).toContain('col::number, col::text, or col::floating_timestamp');
+    expect(hint).toContain("'2026-10-01'");
+    expect(hint).toContain("'2026-10-01T00:00:00Z'");
     expect(text).toContain('`col::number`, `col::text`, or `col::floating_timestamp`');
   });
 
@@ -759,6 +761,50 @@ describe('socrata_query_dataset soql_error names the columns behind the fix (#73
         `Recovery: The query names \`${name}\` (${column.type}). ${RULES} To use a column as another type, cast it: \`${castA}\` or \`${castB}\`.`,
       );
       expect(fetchSpy).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([
+    ['inspection_date', 'floating_timestamp', "inspection_date >= '2026-10-01'"],
+    ['inspection_date', 'calendar_date', "inspection_date >= '2026-10-01'"],
+    [':updated_at', 'fixed_timestamp', ":updated_at >= '2026-10-01T00:00:00Z'"],
+  ])(
+    'offers a quoted ISO comparison for %s (%s) on both surfaces',
+    async (field_name, type, example) => {
+      const { error, text } = await failing(
+        SOQL_400.districtEquals11,
+        bareRows([field_name], [type]),
+        { domain: 'data.cityofnewyork.us', dataset_id: '43nn-pn8j' },
+        { where: `${field_name} >= 2026-10-01` },
+      );
+      expect(error.data).toMatchObject({
+        reason: 'soql_error',
+        socrataCode: 'query.soql.type-mismatch',
+        referenced_columns: [{ field_name, type }],
+      });
+      const hint = error.data.recovery?.hint;
+      expect(hint).toContain(`${field_name} (${type})`);
+      expect(hint).toContain(example);
+      expect(hint).not.toContain('::');
+      expect(text.replaceAll('`', '')).toContain(hint);
+      expect(text).toContain(`\`${example}\``);
+    },
+  );
+
+  it.each(['floating_timestamp', 'fixed_timestamp', 'text'])(
+    'does not blame the first of two references (%s and number)',
+    async (type) => {
+      const { error, text } = await failing(
+        SOQL_400.districtEquals11,
+        bareRows(['inspection_date', 'score'], [type, 'number']),
+        { domain: 'data.cityofnewyork.us', dataset_id: '43nn-pn8j' },
+        { where: "inspection_date >= '2026-10-01' AND score > 'abc'" },
+      );
+      const hint = error.data.recovery?.hint;
+      expect(hint).toContain(`inspection_date (${type}) and score (number)`);
+      expect(hint).toContain('Check each comparison');
+      expect(hint).not.toContain('::');
+      expect(text.replaceAll('`', '')).toContain(hint);
     },
   );
 

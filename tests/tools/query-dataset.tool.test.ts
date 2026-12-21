@@ -486,7 +486,7 @@ describe('queryDataset', () => {
 
     const hintOf = (err: McpError) => (err.data?.recovery as { hint?: string } | undefined)?.hint;
 
-    it('names every referenced column with its type, casts the first to its other types, all as literals', async () => {
+    it('names every referenced column with its type without assuming the first is wrong', async () => {
       const err = await rethrown({
         reason: 'soql_error',
         socrataCode: 'query.soql.type-mismatch',
@@ -498,15 +498,20 @@ describe('queryDataset', () => {
       });
 
       expect(hintOf(err)).toBe(
-        "The query names district (text), id (number), and date (floating_timestamp). Text columns need single-quoted strings (year='2020'), and a quoted value matches only as stored; Number columns use bare literals (year=2020). To use a column as another type, cast it: district::number or district::floating_timestamp.",
+        "The query names district (text), id (number), and date (floating_timestamp). Check each comparison or function argument. Text columns need single-quoted strings (year='2020'), and a quoted value matches only as stored; Number columns use bare literals (year=2020). Compare calendar_date or floating_timestamp columns with single-quoted ISO dates such as '2026-10-01'.",
       );
-      expect(err.literals).toEqual([
-        'district',
-        'id',
-        'date',
-        'district::number',
-        'district::floating_timestamp',
-      ]);
+      expect(err.literals).toEqual(['district', 'id', 'date']);
+    });
+
+    it('describes ISO comparisons and system catalog names before the call', () => {
+      for (const text of [queryDataset.description, queryDataset.input.shape.where.description]) {
+        expect(text).toContain('calendar_date or floating_timestamp');
+        expect(text).toContain("'2026-10-01'");
+        expect(text).toContain('fixed_timestamp');
+        expect(text).toContain("'2026-10-01T00:00:00Z'");
+      }
+      expect(queryDataset.input.shape.table_name.description).toContain('pg_tables');
+      expect(queryDataset.output.shape.rows.description).toContain('booleans');
     });
 
     it('falls back to the column-free casts when the service read no columns', async () => {
