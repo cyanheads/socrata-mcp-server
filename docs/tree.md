@@ -1,6 +1,6 @@
 # socrata-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 13:34:19
+Generated on: 2026-12-28 15:56:58
 
 ```text
 socrata-mcp-server/
@@ -31,6 +31,7 @@ socrata-mcp-server/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
+│   ├── 0.8.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

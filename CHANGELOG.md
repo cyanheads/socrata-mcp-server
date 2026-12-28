@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-28 · ⚠️ Breaking
+
+European Discovery catalog fallback, 61 live portals, asset URLs and view queries, DataCanvas column renaming and canvas_offset, headerless type fallback, and tighter DuckDB SQL gating.
+
 ## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-21
 
 Dataset metadata now includes publisher attribution and portal-specific coverage and refresh details when available.
