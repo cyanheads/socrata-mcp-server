@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.7.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/socrata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/%40cyanheads%2Fsocrata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/socrata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.7.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/socrata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/%40cyanheads%2Fsocrata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/socrata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -32,7 +32,7 @@ Query city, county, state, and federal open-data portals built on Socrata. Disco
 | Tool | Description |
 |:---|:---|
 | `socrata_list_portals` | List known Socrata-powered government open-data portals with domain, organization name, and approximate dataset count |
-| `socrata_find_datasets` | Search for datasets across all Socrata portals or scope to one portal via the Discovery API |
+| `socrata_find_datasets` | Search for datasets across the US Discovery catalog or scope to any US or European portal by domain |
 | `socrata_get_dataset` | Fetch full metadata and typed column schema for a dataset by ID — required before writing SoQL queries |
 | `socrata_query_dataset` | Execute a SoQL query against any dataset: search, select, where, group, having, order, with DataCanvas spillover |
 | `socrata_dataframe_describe` | List registered tables in a DataCanvas session — schema, row count, column names |
@@ -62,8 +62,8 @@ All resource data is also reachable via tools. Use the corresponding tool for ag
 
 ### `socrata_list_portals` <sub>tool</sub>
 
-- Curated catalog of 39 well-known city, county, state, and federal portals — every member verified live in the Discovery catalog
-- Per-portal dataset counts fetched live from the Discovery API, cached ~24 hours (`0` means the portal exposes no dataset assets to the catalog; `null` means the count is temporarily unavailable)
+- Curated catalog of 61 well-known city, county, state, federal, Canadian, international, and European portals (53 indexed on the US Discovery catalog and 8 on the European catalog) — every member verified live in its Discovery catalog; unlisted portals can still be searched directly by passing their `domain` to `socrata_find_datasets`
+- Per-portal dataset counts fetched live from each portal's Discovery catalog (US or EU), cached ~24 hours (`0` means the portal exposes no dataset assets to the catalog; `null` means the count is temporarily unavailable)
 - Client-side substring filtering on domain or organization name; pagination up to 200 per page with offset
 - Returns domain (pass to `socrata_find_datasets`), organization name, and approximate dataset count; the count includes datasets a portal federates from another Socrata tenant (Austin, Illinois, Mesa, and San Francisco publish through a data hub; Seattle catalogs under a sibling tenant)
 - Never fails on an upstream error — a count that cannot be fetched, or that the call's 50-second deadline cuts off, keeps its last known value, or comes back `null` when it has none, and the listing still returns
@@ -74,52 +74,54 @@ All resource data is also reachable via tools. Use the corresponding tool for ag
 ### `socrata_find_datasets` <sub>tool</sub>
 
 - Full-text query across dataset names/descriptions; scope with `domain`, filter by the portal's own `categories`/`tags` (several values of one filter are ORed), restrict `only` to an asset type (datasets, maps, files, calendars, stories)
+- Unscoped searches query the US Discovery catalog (`api.us.socrata.com`) only; pass `domain` to discover datasets on European Socrata portals (falls back to `api.eu.socrata.com` when US Discovery answers `Domain not found` 404) or any unlisted portal directly
 - `categories` and `tags` require `domain`: each portal assigns its own, and without one Discovery matches them against a Socrata-wide taxonomy the results never report. Either without `domain` fails `domain_required` before any request; search across portals with `query`. An empty array or a blank entry reads as unset
 - Sort by relevance, page views, created date, or updated date; `limit` up to 10,000 with `SOCRATA_CLAMP_LIMITS` on, served 100 per call with a notice naming the offset that continues (the schema maximum is 100 with it off)
 - Discovery serves only the first 10,000 matches of a search: `offset` must stay below 10,000, and `totalCount` stops at 10,000 with `totalCountCapped: true` marking that figure a lower bound
-- Returns dataset IDs, names, domains, tags, update timestamps, and `column_names` — the API field names SoQL takes (`cuisine_description`, not the display label `CUISINE DESCRIPTION`), computed-region columns dropped — call `socrata_get_dataset` for typed schema before writing queries
+- Returns dataset IDs, names, domains, portal page `url` (when valid HTTP/S), tags, update timestamps, `description_may_be_truncated` (`true` when Discovery's description hits its 4,000-character catalog limit; call `socrata_get_dataset` for the full text), and `column_names` — the API field names SoQL takes (`cuisine_description`, not the display label `CUISINE DESCRIPTION`), computed-region columns dropped — call `socrata_get_dataset` for typed schema before writing queries
 - Each result carries `asset_type` (`dataset`, `filter`, `map`, `chart`, `story`, `href`, …; only `dataset` and `filter` answer `socrata_query_dataset` with rows) and `parent_dataset_ids`, the assets a filter, map, chart, or story is built from (`dfnk-7re6`, Chicago's crimes map → `x2n5-8w5q`); each is absent when the catalog lists none
-- Recovery hints on empty results — echoes applied filters and suggests how to broaden; a page past the last match says so and names the offset to page below. The notice also covers a `limit` served below the one requested
+- Recovery hints on empty results — echoes applied filters and suggests how to broaden (including passing `domain` for European portals on an unscoped miss); a page past the last match says so and names the offset to page below. The notice also covers a `limit` served below the one requested
 - `domain` takes a bare hostname; URL forms (`https://data.cdc.gov/`) are reduced to the host. A scoped search covers every dataset the portal publishes, including ones federated from another Socrata tenant, reported under the portal's own domain
-- Typed errors: `domain_required` when `categories` or `tags` arrive without `domain`, `result_window_exceeded` when `offset` is 10,000 or more, `rate_limited` (retryable) when the Discovery API returns 429, `retry_deadline_exceeded` (retryable) when the call passes its 50-second deadline, `unknown_domain` when the Discovery catalog does not index the domain, `invalid_domain` when the domain is not a hostname
+- Typed errors: `domain_required` when `categories` or `tags` arrive without `domain`, `result_window_exceeded` when `offset` is 10,000 or more, `rate_limited` (retryable) when the Discovery API returns 429, `retry_deadline_exceeded` (retryable) when the call passes its 50-second deadline, `unknown_domain` when neither the US nor European Discovery catalog indexes the domain, `invalid_domain` when the domain is not a hostname
 
 ---
 
 ### `socrata_get_dataset` <sub>tool</sub>
 
-- Returns field names, Socrata data types, descriptions, row count (with `row_count_source` provenance), licensing, and `asset_type` (`dataset`, `filter`, `map`, …) when available; only `dataset` and `filter` answer `socrata_query_dataset` with rows
+- Returns field names, Socrata data types, descriptions, row count (with `row_count_source` provenance), licensing, canonical portal page `url`, and `asset_type` (`dataset`, `filter`, `map`, …) when available; only `dataset` and `filter` answer `socrata_query_dataset` with rows
+- Exposes `view_query` on filtered views when the portal publishes the saved SoQL query (`queryString`), `file` download metadata (`url`, `name`, `mime_type`, `size_bytes`) on hosted file assets, and deduplicated HTTP(S) `external_urls` on `href` / `federated_href` link assets
 - `dataset_id` is always the ID requested; when it is an alias the portal answers with another dataset's record, `canonical_dataset_id` names that record's ID, and the columns are still the ones the requested ID's rows carry
 - The portal may supply `attribution`, `attribution_link` and `custom_metadata`. The last keeps the portal's own groups and labels for details such as coverage, update frequency and suggested citation. Check the observations themselves before treating a period as complete
 - Match WHERE literals to `data_type`. Use a bare number (`year=2023`), single-quoted text (`year='2023'`) or a quoted ISO date for `calendar_date` / `floating_timestamp` (`inspection_date >= '2026-10-01'`)
 - Excludes computed region columns (`:@computed_region_*`) to reduce noise; includes per-column non-null counts when available
 - Dataset IDs are portal-scoped — pass the `domain` from the same `socrata_find_datasets` result; URL-form domains are reduced to the host. `dataset_id` takes either letter case and is sent lowercased; a malformed ID fails argument validation before any request
-- Typed errors: `not_found` (no such dataset on the domain queried — the message names the ID and domain, and the recovery names the portal that holds the ID when the Discovery catalog knows it), `unknown_domain` (the domain is not serving the Socrata API — it does not resolve, is not a Socrata portal, or redirects elsewhere; fails on the first attempt), `invalid_domain` (not a hostname), `rate_limited` (retryable; honors the upstream `Retry-After`), `retry_deadline_exceeded` (retryable; the call passed its 50-second deadline)
+- Typed errors: `not_found` (no such dataset on the domain queried — the message names the ID and domain, and the recovery names the portal that holds the ID when the US or European Discovery catalog knows it), `unknown_domain` (the domain is not serving the Socrata API — it does not resolve, is not a Socrata portal, or redirects elsewhere; fails on the first attempt), `invalid_domain` (not a hostname), `rate_limited` (retryable; honors the upstream `Retry-After`), `retry_deadline_exceeded` (retryable; the call passed its 50-second deadline)
 - Always call before writing a `socrata_query_dataset` WHERE clause
 
 ---
 
 ### `socrata_query_dataset` <sub>tool</sub>
 
-- `search` for quick full-text lookup (`$q`), or combine `select`/`where`/`group`/`having`/`order` for full analytical control — clauses reference columns by API field name (`field_name` from `socrata_get_dataset`), never the display label; operators `=`, `!=`, `>`, `<`, `LIKE`, `IN(...)`, `BETWEEN`, `IS NULL`, `starts_with()`, `contains()`, `AND`, `OR`, `NOT`
+- `search` for quick full-text lookup (`$q`), or combine `select`/`where`/`group`/`having`/`order` for full analytical control — clauses reference columns by API field name (`field_name` from `socrata_get_dataset`), never the display label; operators `=`, `!=`, `>`, `<`, `LIKE`, `IN(...)`, `BETWEEN`, `IS NULL`, `starts_with()`, `contains()`, `caseless_eq()`, `caseless_contains()`, `AND`, `OR`, `NOT`. Text filters with `=` and `contains()` are case-sensitive — use `caseless_eq(col, 'value')` or `caseless_contains(col, 'value')` for case-insensitive matches
 - Aggregation via `count(*)`, `sum()`, `avg()`, `min()`, `max()` with `group`/`having`
-- `not_tabular` identifies assets without queryable rows: SODA refuses row access (stories, measures, files, external links), or answers with no fields (maps, charts, calendars, visualizations), which fails before any recount or staging. For either kind the recovery names the tables the asset is built on (`a7mk-8suc is a map built on t6tk-mr48; query that dataset_id on data.nj.gov.`, `9hpx-asd8 is a story built on e52k-ymww; query that dataset_id on data.ny.gov.`), with `dataset_id`, `asset_type`, and `parent_dataset_ids` in the error data; without a listed parent, search with `only: "datasets"`. `query_rejected` identifies a gateway refusal of query clauses when a bare row request succeeds; simplify the query and use SoQL `case(condition, value, true, fallback)` for conditional aggregates.
-- `limit` up to 50,000 with `SOCRATA_CLAMP_LIMITS` on, but one call returns at most 5,000 rows: a larger `limit` is served as 5,000, with a notice naming the offset that continues when more rows match (off, the schema maximum is 5,000). Page with `offset`
+- `not_tabular` identifies assets without queryable rows: SODA refuses row access (stories, measures, files, external links), or answers with no fields (maps, charts, calendars, visualizations), which fails before any recount or staging. Recovery names any parent tables (`a7mk-8suc is a map built on t6tk-mr48; query that dataset_id on data.nj.gov.`, `9hpx-asd8 is a story built on e52k-ymww; query that dataset_id on data.ny.gov.`), with `dataset_id`, `asset_type`, and `parent_dataset_ids` in the error data, and for `file`, `href`, `federated_href`, and `story` assets directs callers to `socrata_get_dataset` for the portal page URL and any file download or external links; without a listed parent, it also suggests searching with `only: "datasets"`. `query_rejected` identifies a gateway refusal of query clauses when a bare row request succeeds; simplify the query and use SoQL `case(condition, value, true, fallback)` for conditional aggregates.
+- `limit` up to 50,000 with `SOCRATA_CLAMP_LIMITS` on, but one call returns at most 5,000 rows: a larger `limit` is served as 5,000, with a notice naming the offset that continues when more rows match (off, the schema maximum is 5,000). Page with `offset` using one unique `order` (`:id` for plain rows where available, all grouping expressions for grouped queries such as `n DESC, col`, or all distinct projected values for `SELECT DISTINCT`; restart at `offset: 0` when adding or changing `order` — live updates can still shift pages)
 - `total_count` counts the query as written — groups for a grouped query, distinct values for a distinct select — through a bounded SoQL `$query` pipe recount. It is present when the match holds more rows than the response, and absent when the response holds the whole match or when the recount failed or ran past 15 seconds. `truncated` is set only when `total_count` exceeds `offset + row_count`, or when the page fills `limit` and no count exists
-- An empty page at `offset > 0` gets a past-the-end notice naming the match size, or a may-be-past-the-end notice when the count failed
+- Zero-row notices are clause-aware at `offset: 0` (echoing active `where`, `search`, and `having` filters, and flagging `=`/`contains()` case sensitivity when `where` is active); an empty page at `offset > 0` gets a past-the-end notice naming the match size, or a may-be-past-the-end notice when the count failed
 - `assembled_query` echoes the SoQL string. SODA 2.1 returns numbers as strings and can return nested objects for geo and location columns
-- When the server has a canvas and more rows match past the page, up to 50,000 matching rows spill to a DataCanvas table whatever the `limit` (`canvas_id`, `table_name`, `canvas_row_count`) — list its columns with `socrata_dataframe_describe`, then run SQL with `socrata_dataframe_query`. A small `limit` (e.g. 10) stages a large match without a large inline page. Staging is one SODA request; if it fails or runs out of time the call still returns its inline rows, with no `canvas_id` and a notice saying nothing was staged
+- When the server has a canvas and more rows match past the page, up to 50,000 matching rows starting at `offset` spill to a DataCanvas table whatever the `limit` (`canvas_id`, `table_name`, `canvas_row_count`, `canvas_offset`) — pass `offset: 0` to stage from the start, list its columns with `socrata_dataframe_describe`, then run SQL with `socrata_dataframe_query`. A small `limit` (e.g. 10) stages a large match without a large inline page. Staging strips only `:@computed_region_*` (keeping selected system columns like `:id`/`:updated_at` as `_id`/`_updated_at`) and deterministically renames reserved, catalog-blocked, overly long, non-identifier, or colliding column names (`group` → `group_`, `pg_tables` → `pg_tables_`), reported in `canvas_renamed_columns`. When SODA omits type headers on an unprojected spill, the server falls back once to `/api/views/<id>.json` (skipped on projections); unresolved or non-numeric columns stay `VARCHAR` with a `TRY_CAST(col AS DOUBLE)` notice. Staging is one SODA request; if it fails or runs out of time the call still returns its inline rows, with no `canvas_id` and a notice saying nothing was staged
 - `stage: false` returns the page alone: no staging request and no canvas, with the rows, counts, and paging notice a server without a canvas returns. A `canvas_id` or `table_name` sent with it goes unused, and the notice names it. On a server without a canvas, `stage` changes nothing
 - `table_name` names the staged table (default derived from `dataset_id`, e.g. `ijzp_q8t2_rows`). Spilling under a name the canvas already holds replaces that table, and the notice reports the replacement; pass a distinct `table_name` with the same `canvas_id` to keep several filtered extracts of one dataset side by side. When a named call stages nothing because the whole match fits the page, or the server has no canvas, the notice says so; a `limit` below the page's row count stages a match that fits
 - Use an extract name such as `crimes_2024`. If the canvas SQL gate blocks the name as a system catalog reference (e.g. `pg_tables`), the call skips staging, keeps the page and gives a rename hint in `notice`
 - Every request of a call shares one 50-second deadline, retries and backoffs included
-- Typed errors: `not_tabular`, `query_rejected`, `not_found` (names the ID, the domain queried, and the portal holding the ID when known), `unknown_domain`, `invalid_domain`, `soql_error` (bad SoQL, unknown column or function, or type mismatch — carries the upstream `socrataCode` and, when upstream names it, the offending `column`; a type mismatch adds `referenced_columns`, the fields the query names with their types, and an unknown column `similar_columns`, from one bare row request; the recovery hint matches the code: API field names for a parse error, the similar field names or both fixes for an unknown identifier, type-specific quoting and casts such as `district::number` for a single text column or a quoted ISO literal for a date comparison, the SoQL function list for an unknown function), `rate_limited` (retryable; honors the upstream `Retry-After`), `retry_deadline_exceeded` (retryable; the call passed its 50-second deadline)
+- Typed errors: `not_tabular`, `query_rejected`, `not_found` (names the ID, the domain queried, and the portal holding the ID when known), `unknown_domain`, `invalid_domain`, `soql_error` (bad SoQL, unknown column or function, type mismatch, or grouping/aggregate-context error — carries the upstream `socrataCode` and, when upstream names it, the offending `column`; on a type mismatch or named unknown column, one bare `$limit=0` row request — falling back once to `/api/views/<id>.json` if headerless — adds `referenced_columns` or `similar_columns`; recovery hints match the code: API field names, doubled apostrophes `'WENDY''S'`, and omitting `SELECT`/`WHERE`/`GROUP BY`/`HAVING`/`ORDER BY` keywords for a parse error; similar field names or quoting for an unknown identifier; type-specific quoting and casts for a type mismatch; the SoQL function list for an unknown function; `group` rules for `column-not-in-group-bys`; and moving aggregate filters from `where` to `having` for `aggregate-in-ungrouped-context`), `rate_limited` (retryable; honors the upstream `Retry-After`), `retry_deadline_exceeded` (retryable; the call passed its 50-second deadline)
 
 ---
 
 ### `socrata_dataframe_describe` <sub>tool</sub>
 
 - Requires `canvas_id` from a prior `socrata_query_dataset` spill — canvases cannot be enumerated, so omitting it fails with `canvas_id_required` rather than listing tables
-- Shows table name, row count, and DuckDB column types for each registered table (SODA `number` → `DOUBLE`)
+- Shows table name, row count, and DuckDB column types for each registered table (SODA `number` → `DOUBLE` when type metadata is available and all non-null values parse as finite numbers; unresolved or non-numeric columns stay `VARCHAR`)
 - Typed errors: `canvas_id_required`, `canvas_not_found` (expired or unknown token — re-run `socrata_query_dataset` to stage a fresh canvas)
 
 ---
@@ -127,7 +129,7 @@ All resource data is also reachable via tools. Use the corresponding tool for ag
 ### `socrata_dataframe_query` <sub>tool</sub>
 
 - SELECT-only SQL against a `canvas_id` table staged by `socrata_query_dataset`; DDL, DML, file references, file-reading functions, engine-setting functions (`current_schema`, `current_setting`), and any name spelled like a DuckDB metadata view (`pg_type`, `duckdb_tables`, `sqlite_master`), even as a column alias or CTE name, are rejected. Use direct table references instead of `query_table`; `query()` accepts only a single SQL string literal. Qualify a staged column named `current_schema` with its table (`t.current_schema`).
-- Spilled columns are typed from the SODA response headers: `number` columns (aggregate aliases included) are `DOUBLE`, so numeric comparisons work without a cast (`year > 2020`, `amount < 500`); text and timestamp columns stay `VARCHAR` — compare times with `CAST(date AS TIMESTAMP)`
+- Spilled columns are typed from SODA response headers (or `/api/views/<id>.json` on headerless unprojected spills): `number` columns (aggregate aliases included) are `DOUBLE` when type metadata is available and all non-null values parse as finite numbers, so numeric comparisons work without a cast (`year > 2020`, `amount < 500`); text, timestamp, and unresolved or non-numeric columns stay `VARCHAR` — cast numbers with `TRY_CAST(col AS DOUBLE)` and compare times with `CAST(date AS TIMESTAMP)`
 - `limit` up to 50,000 with `SOCRATA_CLAMP_LIMITS` on (default 1000), but one call returns at most 10,000 rows: a larger `limit` is served as 10,000. When more rows match, the notice gives the paging recipe — `ORDER BY` a unique column with `LIMIT`/`OFFSET` in the SQL. With the switch off, the schema maximum is 10,000
 - `content[]` shows the `**SQL:**` echo as a code span, or as a fenced `sql` block when the SQL spans lines; `structuredContent` carries it unchanged
 - Typed errors: `canvas_disabled` (`CANVAS_PROVIDER_TYPE=none`), `canvas_not_found`, `table_not_found`, `sql_rejected` (non-SELECT, a file or system catalog reference — a column alias or CTE named like a metadata view counts — or a denied function or operator), `invalid_sql` (a syntax error or an unknown column or function), `sql_execution_error` (a SELECT that fails on the staged rows, such as a failed `CAST`)
@@ -147,17 +149,17 @@ All resource data is also reachable via tools. Use the corresponding tool for ag
 
 ### `socrata://datasets/{domain}/{datasetId}` <sub>resource</sub>
 
-- Returns the same payload as `socrata_get_dataset`, including typed columns, descriptions, row count, licensing and any publisher metadata
+- Returns the same payload as `socrata_get_dataset`, including typed columns, descriptions, row count, licensing, `url`, `view_query`, `file`, `external_urls`, and any publisher metadata
 - `domain` and `datasetId` come from `socrata_find_datasets`; `datasetId` must match the four-by-four pattern (e.g. `kzjm-xkqj`), in either letter case, and is fetched lowercased
-- Fails params validation on a malformed ID, and not-found when the dataset doesn't exist on the domain (naming the portal that holds the ID when the Discovery catalog knows it)
+- Fails params validation on a malformed ID, and not-found when the dataset doesn't exist on the domain (naming the portal that holds the ID when the US or European Discovery catalog knows it)
 
 ---
 
 ### `socrata://portals` <sub>resource</sub>
 
-- Curated catalog of 39 known Socrata portals, cursor-paginated (`cursor` param, default 50 per page, capped at 200)
-- Returns domain, organization name, and approximate dataset count (`0` = no dataset assets, `null` = temporarily unavailable; a count the 50-second call deadline cuts off keeps its last known value, or is `null` when it has none), cached ~24 hours
-- Pass `domain` to `socrata_find_datasets` to scope a search to one portal
+- Curated catalog of 61 known Socrata portals (53 US Discovery + 8 European Discovery), cursor-paginated (`cursor` param, default 50 per page, capped at 200)
+- Returns domain, organization name, and approximate dataset count from each portal's Discovery catalog (`0` = no dataset assets, `null` = temporarily unavailable; a count the 50-second call deadline cuts off keeps its last known value, or is `null` when it has none), cached ~24 hours
+- Pass `domain` to `socrata_find_datasets` to scope a search to one portal; unlisted portals can also be searched directly by `domain`
 
 ---
 
@@ -173,7 +175,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 Socrata-specific:
 
 - Full Socrata SODA 2.1 API integration — SoQL query builder with select, where, group, having, order, search, limit, offset
-- Discovery API for cross-portal dataset search and per-portal dataset counts (curated 39-portal catalog, counts cached ~24h)
+- Discovery API for cross-portal dataset search and per-portal dataset counts (curated 61-portal US + European catalog, counts cached ~24h; domain-scoped `api.eu.socrata.com` fallback)
 - App token support (`SOCRATA_APP_TOKEN`) for higher per-IP rate limits
 - Configurable default portal domain via `SOCRATA_DEFAULT_DOMAIN`
 - DataCanvas spillover (DuckDB, bundled) — large query results register as SQL tables for analytical queries
@@ -183,7 +185,7 @@ Agent-friendly output:
 - Assembled SoQL string echoed in every `socrata_query_dataset` response so agents can learn and refine syntax
 - Recovery hints on empty results — echoes applied filters with specific suggestions for broadening
 - Truncation disclosure — `truncated`/`shown`/`cap` fields when more rows match past the page, with guidance to page or raise the limit, naming the staged table and both dataframe tools when the result spilled
-- Typed error reasons across every tool (`not_found`, `not_tabular`, `query_rejected`, `unknown_domain`, `invalid_domain`, `soql_error`, `rate_limited`, `retry_deadline_exceeded`, `result_window_exceeded`, `canvas_id_required`, `canvas_not_found`, `table_not_found`, `sql_rejected`, `invalid_sql`, `sql_execution_error`, `canvas_disabled`) with actionable recovery text
+- Typed error reasons across every tool (`domain_required`, `not_found`, `not_tabular`, `query_rejected`, `unknown_domain`, `invalid_domain`, `soql_error`, `rate_limited`, `retry_deadline_exceeded`, `result_window_exceeded`, `canvas_id_required`, `canvas_not_found`, `table_not_found`, `sql_rejected`, `invalid_sql`, `sql_execution_error`, `canvas_disabled`) with actionable recovery text
 
 ## Getting started
 
@@ -248,7 +250,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ## Running the server
 
-Requires [Bun v1.4.4+](https://bun.sh/) or Node.js v24+.
+Requires [Bun v1.5.0+](https://bun.sh/) or Node.js v24+.
 
 ```sh
 git clone https://github.com/cyanheads/socrata-mcp-server.git
