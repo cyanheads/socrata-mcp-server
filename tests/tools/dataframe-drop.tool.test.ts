@@ -5,6 +5,7 @@
  * @module tests/tools/dataframe-drop.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { createCanvasService, type DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { parseConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -254,10 +255,47 @@ describe('socrata_dataframe_drop — one table', () => {
 
 describe('socrata_dataframe_drop — input and configuration boundaries', () => {
   it('rejects a canvas_id that cannot be a minted token at argument validation', async () => {
-    for (const canvas_id of ['xxxx-invalid', 'short', 'crimes_rows']) {
-      const { error } = failure(await runToolContract(dataframeDrop, { canvas_id }));
+    for (const canvas_id of ['', '   ', 'xxxx-invalid', 'short', 'crimes_rows']) {
+      const { error, text } = failure(await runToolContract(dataframeDrop, { canvas_id }));
       expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data).toMatchObject({ reason: 'invalid_arguments' });
+      expect(text).toContain('invalid_arguments');
     }
+  });
+
+  it('keeps blank table_name dropping the whole canvas under blankAsUnset: false because readOnlyHint is false (#86)', async () => {
+    expect(dataframeDrop.annotations?.readOnlyHint).toBe(false);
+    const canvasId = await stage({ crimes_rows: CRIMES });
+
+    const result = await runToolContract(
+      dataframeDrop,
+      { canvas_id: canvasId, table_name: '' },
+      { input: { blankAsUnset: false } },
+    );
+
+    expect(result.structuredContent).toEqual({
+      canvas_id: canvasId,
+      scope: 'canvas',
+      dropped_tables: [{ table_id: 'crimes_rows', row_count: 150 }],
+      remaining_tables: [],
+    });
+    expect(successText(result)).toContain(`Dropped canvas \`${canvasId}\``);
+  });
+
+  it('retains canvas_id pattern and table_name minLength in tools/list JSON Schema (#86)', () => {
+    const properties = z.toJSONSchema(dataframeDrop.input, { io: 'input' }).properties as Record<
+      string,
+      { type?: string; pattern?: string; minLength?: number }
+    >;
+
+    expect(properties.canvas_id).toMatchObject({
+      type: 'string',
+      pattern: '^[A-Za-z0-9_-]{10}$',
+    });
+    expect(properties.table_name).toMatchObject({
+      type: 'string',
+      minLength: 1,
+    });
   });
 
   it('fails as canvas_disabled, with its recovery hint, when the canvas provider is not configured', async () => {

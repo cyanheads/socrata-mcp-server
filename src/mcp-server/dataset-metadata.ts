@@ -33,8 +33,33 @@ export const DatasetMetadataSchema = z.object({
       "The portal record's own ID, present only when the requested ID is an alias for it. The columns describe the requested ID's rows, which can differ from this ID's.",
     ),
   domain: z.string().describe('Portal domain hosting this dataset.'),
+  url: z
+    .string()
+    .optional()
+    .describe('Canonical portal page URL for this asset (https://<domain>/d/<canonical_id>).'),
   name: z.string().describe('Dataset display name.'),
   asset_type: AssetTypeSchema,
+  file: z
+    .object({
+      url: z.string().describe('Direct download URL for the hosted file asset.'),
+      name: z.string().optional().describe('Original filename when available.'),
+      mime_type: z.string().optional().describe('MIME type when available.'),
+      size_bytes: z.number().optional().describe('File size in bytes when available.'),
+    })
+    .optional()
+    .describe('Direct file download metadata when the asset is a hosted file. Absent otherwise.'),
+  external_urls: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'Deduplicated external HTTP(S) target URLs for link assets (href, federated_href), collected from portal access points. Absent on non-link assets or when none are valid.',
+    ),
+  view_query: z
+    .string()
+    .optional()
+    .describe(
+      'Saved SoQL query defining this view (from the portal views record queryString), copied verbatim when exposed. Absent when none is exposed.',
+    ),
   description: z.string().optional().describe('Dataset description when available.'),
   category: z.string().optional().describe('Domain category when available.'),
   tags: z.array(z.string()).describe('Associated tags.'),
@@ -94,8 +119,21 @@ export function datasetMetadata(meta: DatasetMetadata) {
     dataset_id: meta.datasetId,
     ...(meta.canonicalDatasetId ? { canonical_dataset_id: meta.canonicalDatasetId } : {}),
     domain: meta.domain,
+    ...(meta.url ? { url: meta.url } : {}),
     name: meta.name,
     ...(meta.assetType ? { asset_type: meta.assetType } : {}),
+    ...(meta.file
+      ? {
+          file: {
+            url: meta.file.url,
+            ...(meta.file.name ? { name: meta.file.name } : {}),
+            ...(meta.file.mimeType ? { mime_type: meta.file.mimeType } : {}),
+            ...(meta.file.sizeBytes != null ? { size_bytes: meta.file.sizeBytes } : {}),
+          },
+        }
+      : {}),
+    ...(meta.externalUrls?.length ? { external_urls: meta.externalUrls } : {}),
+    ...(meta.viewQuery ? { view_query: meta.viewQuery } : {}),
     ...(meta.description ? { description: meta.description } : {}),
     ...(meta.category ? { category: meta.category } : {}),
     tags: meta.tags,

@@ -16,5 +16,5 @@ export const AssetTypeSchema = z
   .string()
   .optional()
   .describe(
-    'Catalog asset type, such as dataset, filter (a filtered view), map, chart, calendar, visualization, measure, story, href (an external link), federated_href, file. Only dataset and filter answer socrata_query_dataset with rows. Absent when the catalog lists none.',
+    'Catalog asset type, such as dataset, filter (a filtered view, which can restrict rows or aggregate columns from its parent table; socrata_get_dataset returns its saved query in view_query when exposed), map, chart, calendar, visualization, measure, story, href (an external link), federated_href, file. Only dataset and filter answer socrata_query_dataset with rows. Absent when the catalog lists none.',
   );

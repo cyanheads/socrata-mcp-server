@@ -66,7 +66,7 @@ export const exploreOpenData = prompt('explore_open_data', {
           '',
           '**Step 5 — Aggregate for trends**',
           'Run a follow-up query with `select` + `group` to find distributions and patterns. Examples:',
-          '- Count by category: `select="category, count(*) as n"` + `group="category"` + `order="n DESC"`',
+          '- Count by category: `select="category, count(*) as n"` + `group="category"` + `order="n DESC, category"`',
           '- Sum by year: `select="year, sum(amount) as total"` + `group="year"`',
           '',
           '**Step 6 — Synthesize findings**',

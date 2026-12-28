@@ -6,6 +6,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { AssetTypeSchema } from '@/mcp-server/asset-type-schema.js';
 import { findDatasets } from '@/mcp-server/tools/definitions/find-datasets.tool.js';
@@ -77,26 +78,26 @@ describe('findDatasets', () => {
       totalCount: 0,
       effectiveQuery: '[x](https://example.com)',
       notice:
-        'No datasets matched with query="\\[x\\](https://example.com)", domain=data.cdc.gov, tags=\\*tag\\*. Try broader search terms, remove category/tag filters, or omit domain and those filters to search all portals.',
+        'No datasets matched with query="\\[x\\](https://example.com)", domain=data.cdc.gov, tags=\\*tag\\*. Try broader search terms, remove category/tag filters, or omit domain and those filters to search the US Discovery catalog.',
     });
   });
 
   it.each([
     [
       { query: 'xyzabcnotreal' },
-      'No datasets matched with query="xyzabcnotreal". Try broader search terms.',
+      'No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal.',
     ],
     [
       { domain: 'data.seattle.gov', query: 'xyzabcnotreal' },
-      'No datasets matched with query="xyzabcnotreal", domain=data.seattle.gov. Try broader search terms, or omit domain to search all portals.',
+      'No datasets matched with query="xyzabcnotreal", domain=data.seattle.gov. Try broader search terms, or omit domain to search the US Discovery catalog.',
     ],
     [
       { domain: 'data.cityofchicago.org', categories: ['Public Safety', 'Transportation'] },
-      'No datasets matched with domain=data.cityofchicago.org, categories=Public Safety,Transportation. Try broader search terms, remove category/tag filters, or omit domain and those filters to search all portals.',
+      'No datasets matched with domain=data.cityofchicago.org, categories=Public Safety,Transportation. Try broader search terms, remove category/tag filters, or omit domain and those filters to search the US Discovery catalog.',
     ],
     [
       { domain: '  ', query: 'xyzabcnotreal', tags: [] },
-      'No datasets matched with query="xyzabcnotreal". Try broader search terms.',
+      'No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal.',
     ],
   ])(
     'offers only the levers the empty search can pull on both surfaces (%j)',
@@ -187,7 +188,7 @@ describe('findDatasets', () => {
     const result = await runToolContract(findDatasets, { query: 'xyzabcnotreal', offset: 20 });
 
     expect((result.structuredContent as Record<string, unknown>).notice).toBe(
-      'No datasets matched with query="xyzabcnotreal". Try broader search terms.',
+      'No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal.',
     );
   });
 
@@ -573,7 +574,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
     const result = await runToolContract(def, { query: 'xyzabcnotreal', limit: 1000 });
 
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      'No datasets matched with query="xyzabcnotreal". Try broader search terms.',
+      'No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal.',
     );
   });
 
@@ -656,7 +657,7 @@ describe('findDatasets categories and tags need domain, through the Discovery cl
   let def: typeof findDatasets;
 
   const RECOVERY =
-    'Pass domain to filter one portal by its own categories and tags, or drop categories and tags and use query for a keyword search across every portal.';
+    'Pass domain to filter one portal by its own categories and tags, or drop categories and tags and use query for a keyword search across the US Discovery catalog.';
 
   beforeEach(async () => {
     const { SocrataService } = await vi.importActual<
@@ -876,5 +877,369 @@ describe('findDatasets asset_type and parent_dataset_ids through the Discovery c
     const { shape } = def.output.shape.results.element;
     expect(shape.asset_type.description).toBe(AssetTypeSchema.description);
     expect(shape.parent_dataset_ids.description).toContain('Absent when the catalog lists none');
+  });
+});
+
+describe('findDatasets description truncation (#87) and portal URL (#89) through the Discovery client', () => {
+  let fetchSpy: MockInstance<typeof fetch>;
+  let def: typeof findDatasets;
+  const md = new MarkdownIt();
+
+  beforeEach(async () => {
+    const { SocrataService } = await vi.importActual<
+      typeof import('@/services/socrata/socrata-service.js')
+    >('@/services/socrata/socrata-service.js');
+    def = await loadFindDatasets('true', new SocrataService());
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('flags 4,000-character descriptions on both surfaces after the sealed blockquote and omits others (#87)', async () => {
+    const midTagSuffix = '<u><a href="htt';
+    const exact4000 = `${'a'.repeat(4000 - midTagSuffix.length)}${midTagSuffix}`;
+    const authored4000 = `${'x'.repeat(3999)}.`;
+    expect(exact4000).toHaveLength(4000);
+    expect(authored4000).toHaveLength(4000);
+    const shortDesc = 'Short description.';
+    fetchSpy.mockResolvedValue(
+      Response.json({
+        results: [
+          {
+            resource: { id: 'i98e-djp9', name: 'Building Permits', description: exact4000 },
+            metadata: { domain: 'data.sf.gov' },
+            classification: {},
+            permalink: 'https://data.sf.gov/d/i98e-djp9',
+          },
+          {
+            resource: { id: 'vbim-akqf', name: 'Authored 4000', description: authored4000 },
+            metadata: { domain: 'data.cdc.gov' },
+            classification: {},
+          },
+          {
+            resource: { id: '43nn-pn8j', name: 'Restaurant Inspections', description: shortDesc },
+            metadata: { domain: 'data.cityofnewyork.us' },
+            classification: {},
+            permalink: 'https://data.cityofnewyork.us/d/43nn-pn8j',
+          },
+          {
+            resource: { id: 'aaaa-3999', name: 'Just under', description: 'b'.repeat(3999) },
+            metadata: { domain: 'data.sf.gov' },
+            classification: {},
+          },
+          {
+            resource: { id: 'bbbb-4001', name: 'Just over', description: 'c'.repeat(4001) },
+            metadata: { domain: 'data.sf.gov' },
+            classification: {},
+          },
+        ],
+        resultSetSize: 5,
+      }),
+    );
+
+    const result = await runToolContract(def, { domain: 'data.sf.gov', query: 'building permits' });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const { results } = result.structuredContent as { results: Record<string, unknown>[] };
+    expect(results[0]?.description_may_be_truncated).toBe(true);
+    expect(results[1]?.description_may_be_truncated).toBe(true);
+    expect(results[2]).not.toHaveProperty('description_may_be_truncated');
+    expect(results[3]).not.toHaveProperty('description_may_be_truncated');
+    expect(results[4]).not.toHaveProperty('description_may_be_truncated');
+
+    const sections = contentText(result).split('\n### ').slice(1);
+    expect(sections).toHaveLength(5);
+    expect(sections[0]).toContain('may be truncated');
+    expect(sections[0]).toContain('4,000-character');
+    expect(sections[0]).toContain('socrata_get_dataset');
+    expect(sections[1]).toContain('may be truncated');
+    expect(sections[2]).not.toContain('may be truncated');
+    expect(sections[3]).not.toContain('may be truncated');
+    expect(sections[4]).not.toContain('may be truncated');
+
+    // Verify the truncation note sits outside the description blockquote.
+    const tokens = md.parse(sections[0]!, {});
+    let depth = 0;
+    const noteDepths: number[] = [];
+    for (const token of tokens) {
+      if (token.type === 'blockquote_open') depth++;
+      else if (token.type === 'blockquote_close') depth--;
+      else if (token.type === 'inline' && token.content.includes('may be truncated')) {
+        noteDepths.push(depth);
+      }
+    }
+    expect(noteDepths).toEqual([0]);
+  });
+
+  it('surfaces valid Discovery permalinks as url and markdownLink, omitting invalid URLs (#89)', async () => {
+    const punctUrl = 'https://data.ny.gov/d/7ruf-yihe?q=a (1)/[b]/<c>';
+    fetchSpy.mockResolvedValue(
+      Response.json({
+        results: [
+          {
+            resource: { id: '7ruf-yihe', name: 'NY File', type: 'file' },
+            metadata: { domain: 'data.ny.gov' },
+            classification: {},
+            permalink: punctUrl,
+          },
+          {
+            resource: { id: 'bad1-0001', name: 'Bad URL' },
+            metadata: { domain: 'data.ny.gov' },
+            classification: {},
+            permalink: 'https://user:pass@data.ny.gov/d/bad1-0001',
+          },
+          {
+            resource: { id: 'bad2-0002', name: 'Newline URL' },
+            metadata: { domain: 'data.ny.gov' },
+            classification: {},
+            permalink: 'https://data.ny.gov/d/bad2-0002\n# Heading',
+          },
+        ],
+        resultSetSize: 3,
+      }),
+    );
+
+    const result = await runToolContract(def, { domain: 'data.ny.gov', query: 'file' });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const { results } = result.structuredContent as { results: Record<string, unknown>[] };
+    expect(results[0]?.url).toBe(punctUrl);
+    expect(results[1]).not.toHaveProperty('url');
+    expect(results[2]).not.toHaveProperty('url');
+
+    const text = contentText(result);
+    const tokens = md.parse(text, {});
+    const hrefs = tokens
+      .flatMap((t) => t.children ?? [])
+      .filter((t) => t.type === 'link_open')
+      .map((t) => t.attrGet('href'));
+    expect(hrefs).toEqual(['https://data.ny.gov/d/7ruf-yihe?q=a%20(1)/%5Bb%5D/%3Cc%3E']);
+    expect(text).not.toContain('user:pass');
+    expect(tokens.some((t) => t.type === 'heading_open' && t.tag === 'h1')).toBe(false);
+  });
+});
+
+describe('findDatasets European catalog guidance and EU fallback (#90)', () => {
+  let fetchSpy: MockInstance<typeof fetch>;
+  let def: typeof findDatasets;
+
+  beforeEach(async () => {
+    const { SocrataService } = await vi.importActual<
+      typeof import('@/services/socrata/socrata-service.js')
+    >('@/services/socrata/socrata-service.js');
+    def = await loadFindDatasets('true', new SocrataService());
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('states in tool and domain descriptions that European portals require domain', () => {
+    expect(def.description).toMatch(/European.*domain|domain.*European/i);
+    expect(def.input.shape.domain.description).toMatch(/European/i);
+  });
+
+  it('notes US-only unscoped coverage in empty unscoped notices on both surfaces, not on scoped empty notices', async () => {
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(Response.json({ results: [], resultSetSize: 0 })),
+    );
+
+    const unscoped = await runToolContract(def, { query: 'rdw' });
+    expect(unscoped.isError).toBeFalsy();
+    const unscopedNotice = (unscoped.structuredContent as { notice?: string }).notice ?? '';
+    expect(unscopedNotice).toContain(
+      'Unscoped searches cover the US catalog only; pass domain to search a European portal.',
+    );
+    expect(contentText(unscoped)).toContain(`> ${unscopedNotice}`);
+
+    const scoped = await runToolContract(def, { domain: 'data.seattle.gov', query: 'xyznotreal' });
+    expect(scoped.isError).toBeFalsy();
+    const scopedNotice = (scoped.structuredContent as { notice?: string }).notice ?? '';
+    expect(scopedNotice).not.toContain('European');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('discovers opendata.rdw.nl datasets via EU fallback and renders both surfaces', async () => {
+    fetchSpy.mockImplementation((input) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'api.us.socrata.com') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'Domain not found: opendata.rdw.nl' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      if (url.hostname === 'api.eu.socrata.com') {
+        return Promise.resolve(
+          Response.json({
+            results: [
+              {
+                resource: {
+                  id: 'm9d7-ebf2',
+                  name: 'Open Data RDW: Gekentekende_voertuigen',
+                  type: 'dataset',
+                  columns_field_name: ['kenteken', 'merk'],
+                  data_updated_at: '2026-12-28T07:30:58.000Z',
+                },
+                classification: { domain_category: 'Voertuigen', domain_tags: ['kenteken'] },
+                metadata: { domain: 'opendata.rdw.nl' },
+              },
+            ],
+            resultSetSize: 212,
+          }),
+        );
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const result = await runToolContract(def, {
+      domain: 'opendata.rdw.nl',
+      categories: ['Voertuigen'],
+      tags: ['kenteken'],
+      only: 'datasets',
+      order: 'updated_at',
+      limit: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const sc = result.structuredContent as {
+      results: { dataset_id: string; domain: string; name: string }[];
+      totalCount: number;
+    };
+    expect(sc.totalCount).toBe(212);
+    expect(sc.results[0]).toMatchObject({
+      dataset_id: 'm9d7-ebf2',
+      domain: 'opendata.rdw.nl',
+      name: 'Open Data RDW: Gekentekende_voertuigen',
+    });
+    const text = contentText(result);
+    expect(text).toContain('m9d7-ebf2');
+    expect(text).toContain('opendata.rdw.nl');
+  });
+
+  it('returns scoped empty notice (without unscoped EU note) when EU portal matches zero datasets', async () => {
+    fetchSpy.mockImplementation((input) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'api.us.socrata.com') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'Domain not found: opendata.rdw.nl' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ results: [], resultSetSize: 0 }));
+    });
+
+    const result = await runToolContract(def, {
+      domain: 'opendata.rdw.nl',
+      query: 'zzznomatch',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('domain=opendata.rdw.nl');
+    expect(notice).not.toContain('European');
+    expect(contentText(result)).toContain(`> ${notice}`);
+  });
+});
+
+describe('blank optional fields under mcp-ts-core blank_as_absent (#86)', () => {
+  type FindInput = Parameters<typeof runToolContract<typeof findDatasets>>[1];
+  type ContractOptions = Parameters<typeof runToolContract>[2];
+
+  /** Invoke findDatasets through the wire contract with unvalidated form-client strings. */
+  function callWire(args: Record<string, unknown>, options?: ContractOptions) {
+    return runToolContract(findDatasets, args as FindInput, options);
+  }
+
+  function stubSingleHit() {
+    mockFindDatasets.mockResolvedValue({
+      results: discoveryResults(1),
+      totalCount: 1,
+    });
+  }
+
+  it.each([
+    ['only', { only: '' }],
+    ['order', { order: '' }],
+    ['combined only, order, domain, and query', { only: '', order: '', domain: '', query: '' }],
+  ])(
+    'treats blank %s as omitted under default blank_as_absent on both surfaces',
+    async (_l, args) => {
+      stubSingleHit();
+
+      const result = await callWire(args);
+
+      expect(result.isError).toBeFalsy();
+      expect(mockFindDatasets).toHaveBeenCalledTimes(1);
+      expect(mockFindDatasets).toHaveBeenCalledWith({ limit: 10, offset: 0 }, expect.anything());
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 1,
+        results: [expect.objectContaining({ dataset_id: 'abcd-0000' })],
+      });
+      expect(contentText(result)).toContain('abcd-0000');
+    },
+  );
+
+  it.each([
+    ['only', { only: '' }],
+    ['order', { order: '' }],
+  ])('rejects blank %s with -32602 when blankAsUnset is false', async (field, args) => {
+    stubSingleHit();
+
+    const result = await callWire(args, { input: { blankAsUnset: false } });
+
+    expect(result.isError).toBe(true);
+    expect((result.structuredContent as { error: unknown }).error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: expect.stringContaining(field),
+      data: { reason: 'invalid_arguments' },
+    });
+    expect(contentText(result)).toContain('invalid_arguments');
+    expect(mockFindDatasets).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['whitespace only', { only: '   ' }],
+    ['whitespace order', { order: '   ' }],
+    ['invalid only', { only: 'invalid' }],
+    ['invalid order', { order: 'invalid' }],
+  ])('rejects %s with -32602 before calling the service', async (_label, args) => {
+    stubSingleHit();
+
+    const result = await callWire(args);
+
+    expect(result.isError).toBe(true);
+    expect((result.structuredContent as { error: unknown }).error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_arguments' },
+    });
+    expect(contentText(result)).toContain('invalid_arguments');
+    expect(mockFindDatasets).not.toHaveBeenCalled();
+  });
+
+  it('retains enum constraints on only and order in tools/list JSON Schema', () => {
+    const properties = z.toJSONSchema(findDatasets.input, { io: 'input' }).properties as Record<
+      string,
+      { type?: string; enum?: string[] }
+    >;
+
+    expect(properties.only).toMatchObject({
+      type: 'string',
+      enum: ['datasets', 'maps', 'files', 'calendars', 'stories'],
+    });
+    expect(properties.order).toMatchObject({
+      type: 'string',
+      enum: ['relevance', 'page_views_total', 'created_at', 'updated_at'],
+    });
   });
 });

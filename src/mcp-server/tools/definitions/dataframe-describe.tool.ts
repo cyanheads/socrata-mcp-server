@@ -15,7 +15,7 @@ const ColumnInfoSchema = z
     type: z
       .string()
       .describe(
-        'DuckDB column type (e.g. VARCHAR, DOUBLE, BOOLEAN, JSON). SODA number columns are DOUBLE; text and timestamp columns are VARCHAR.',
+        'DuckDB column type (e.g. VARCHAR, DOUBLE, BOOLEAN, JSON). SODA number columns are DOUBLE when type metadata is available and all values parse as finite numbers; text, timestamp, and unresolved or non-numeric columns stay VARCHAR (use TRY_CAST(col AS DOUBLE) in SQL).',
       ),
   })
   .describe('Column name and DuckDB type.');
@@ -27,7 +27,7 @@ const TableInfoSchema = z
     columns: z
       .array(ColumnInfoSchema)
       .describe(
-        'Column names and DuckDB types. SODA number columns are staged as DOUBLE, so numeric comparisons (year > 2020) need no cast; compare timestamps with CAST(col AS TIMESTAMP).',
+        'Column names and DuckDB types. SODA number columns are staged as DOUBLE when type metadata is available and all values parse as finite numbers, so numeric comparisons (year > 2020) need no cast; when a column stays VARCHAR (e.g. headerless projections or non-numeric values), cast with TRY_CAST(col AS DOUBLE). Compare timestamps with CAST(col AS TIMESTAMP).',
       ),
   })
   .describe('A registered DataCanvas table.');

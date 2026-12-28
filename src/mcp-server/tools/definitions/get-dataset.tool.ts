@@ -9,6 +9,7 @@ import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-
 import { getServerConfig } from '@/config/server-config.js';
 import { DatasetIdSchema } from '@/mcp-server/dataset-id-schema.js';
 import { DatasetMetadataSchema, datasetMetadata } from '@/mcp-server/dataset-metadata.js';
+import { codeEcho } from '@/mcp-server/tools/code-echo.js';
 import {
   escapeTableCell,
   fencedJson,
@@ -130,6 +131,7 @@ export const getDataset = tool('socrata_get_dataset', {
         ? ` | **Canonical ID:** ${result.canonical_dataset_id}`
         : '';
     lines.push(`**ID:** ${result.dataset_id} | **Domain:** ${result.domain}${type}${canonical}`);
+    if (result.url) lines.push(`**URL:** ${markdownLink('Portal page', result.url)}`);
     if (result.category) lines.push(`**Category:** ${escapeMarkdownInline(result.category)}`);
     if (result.tags.length)
       lines.push(`**Tags:** ${result.tags.map(escapeMarkdownInline).join(', ')}`);
@@ -139,6 +141,28 @@ export const getDataset = tool('socrata_get_dataset', {
     }
     if (result.data_updated_at) lines.push(`**Last updated:** ${result.data_updated_at}`);
     if (result.license) lines.push(`**License:** ${escapeMarkdownInline(result.license)}`);
+    if (result.file) {
+      const details = [
+        ...(result.file.mime_type ? [escapeMarkdownInline(result.file.mime_type)] : []),
+        ...(result.file.size_bytes != null
+          ? [`${result.file.size_bytes.toLocaleString()} bytes`]
+          : []),
+      ];
+      const suffix = details.length ? ` (${details.join(', ')})` : '';
+      lines.push(
+        `**File:** ${markdownLink(result.file.name ?? 'Download', result.file.url)}${suffix}`,
+      );
+    }
+    if (result.external_urls?.length) {
+      lines.push(
+        '',
+        '**External URLs:**',
+        ...result.external_urls.map((u) => `- ${markdownLink(u, u)}`),
+      );
+    }
+    if (result.view_query) {
+      lines.push('', ...codeEcho('View query', result.view_query));
+    }
     const { attribution, attribution_link, custom_metadata } = result;
     if (attribution || custom_metadata) {
       lines.push(

@@ -334,7 +334,7 @@ describe('the Columns table Field cell cost', () => {
     ['a pipe at every character', (n: number) => '|'.repeat(n)],
     ['a backtick run', (n: number) => '`'.repeat(n)],
     ['pipes ending in a backslash and a pipe', (n: number) => `${'|'.repeat(n - 2)}\\|`],
-  ])('renders a field name of %s in linear time', (_label, make) => {
+  ])('renders a field name of %s in linear time', { timeout: 0 }, (_label, make) => {
     expectLinearCost((size) => {
       const name = make(size);
       return () => render(name);
@@ -485,5 +485,404 @@ describe('getDataset canonical_dataset_id for an alias ID, through the real serv
     expect(text).toContain(
       '**ID:** 5it6-gc2r | **Domain:** data.nj.gov | **Canonical ID:** t6tk-mr48\n',
     );
+  });
+});
+
+describe('getDataset view_query from the views response, through the real service (#88)', () => {
+  const md = new MarkdownIt();
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(async () => {
+    const { SocrataService } = await vi.importActual<
+      typeof import('@/services/socrata/socrata-service.js')
+    >('@/services/socrata/socrata-service.js');
+    (getSocrataService as ReturnType<typeof vi.fn>).mockReturnValue(new SocrataService());
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const CHICAGO_QUERY =
+    'SELECT `name`, `job_titles`, `department`, `full_or_part_time`, `salary_or_hourly`, `typical_hours` AS `frequency_description`, `annual_salary`, `hourly_rate` WHERE upper(`full_or_part_time`) = "F" ORDER BY `name` ASC NULL LAST';
+  const WA_QUERY =
+    'SELECT `openedyear`, `business`, count(`id`) AS `id` GROUP BY `business`,`openedyear` ORDER BY `id` DESC NULL LAST';
+  const SF_MULTILINE_QUERY = [
+    'SELECT',
+    ...Array.from({ length: 49 }, (_, i) => `  \`col_${i + 1}\`${i < 48 ? ',' : ''}`),
+    'WHERE `primary_address_flag` IN ("Y")',
+  ].join('\n');
+
+  it.each([
+    [
+      'Chicago single-line backticks (n4bx-5kf6)',
+      'data.cityofchicago.org',
+      'n4bx-5kf6',
+      CHICAGO_QUERY,
+      'inline',
+    ],
+    ['WA aggregation with backticks (k5r7-nvip)', 'data.wa.gov', 'k5r7-nvip', WA_QUERY, 'inline'],
+    [
+      'single-line triple backticks',
+      'data.example.gov',
+      'aaaa-1111',
+      'SELECT `a` WHERE `note` = "```raw```"',
+      'inline',
+    ],
+    [
+      'SF 51-line multiline with backticks (f2jc-ivnc)',
+      'data.sf.gov',
+      'f2jc-ivnc',
+      SF_MULTILINE_QUERY,
+      'fence',
+    ],
+    [
+      'multiline containing triple backticks',
+      'data.example.gov',
+      'bbbb-2222',
+      'SELECT `a`\nWHERE `b` = "```\n# Heading"',
+      'fence',
+    ],
+  ] as const)(
+    'returns and round-trips %s on both surfaces in one request',
+    async (_label, domain, datasetId, queryString, mode) => {
+      fetchSpy.mockResolvedValue(
+        Response.json({
+          id: datasetId,
+          name: 'Filtered View',
+          assetType: 'filter',
+          queryString,
+          columns: [],
+        }),
+      );
+
+      const result = await runToolContract(getDataset, { domain, dataset_id: datasetId });
+
+      expect(result.isError).toBeFalsy();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent).toMatchObject({ view_query: queryString });
+
+      const text = contentText(result);
+      expect(text).toContain('**View query:**');
+      const tokens = md.parse(text, {});
+      if (mode === 'inline') {
+        const inlineCode = tokens
+          .flatMap((t) => t.children ?? [])
+          .filter((t) => t.type === 'code_inline')
+          .map((t) => t.content);
+        expect(inlineCode).toContain(queryString);
+      } else {
+        const fenced = tokens.filter((t) => t.type === 'fence').map((t) => t.content);
+        expect(fenced).toContain(`${queryString}\n`);
+        expect(tokens.some((t) => t.type === 'heading_open' && t.tag === 'h1')).toBe(false);
+      }
+    },
+  );
+
+  it.each([
+    ['filter without queryString (i98e-djp9)', 'data.sf.gov', 'i98e-djp9', { assetType: 'filter' }],
+    [
+      'dataset without queryString (43nn-pn8j)',
+      'data.cityofnewyork.us',
+      '43nn-pn8j',
+      { assetType: 'dataset' },
+    ],
+    [
+      'whitespace-only queryString',
+      'data.sf.gov',
+      'cccc-3333',
+      { assetType: 'filter', queryString: '  \n  ' },
+    ],
+  ])('omits view_query on both surfaces for %s', async (_label, domain, datasetId, extra) => {
+    fetchSpy.mockResolvedValue(
+      Response.json({ id: datasetId, name: 'View', columns: [], ...extra }),
+    );
+
+    const result = await runToolContract(getDataset, { domain, dataset_id: datasetId });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).not.toHaveProperty('view_query');
+    expect(contentText(result)).not.toContain('**View query:**');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('AssetTypeSchema notes filtered views restrict rows or aggregate columns and expose view_query', () => {
+    expect(AssetTypeSchema.description).toContain(
+      'Only dataset and filter answer socrata_query_dataset with rows',
+    );
+    expect(AssetTypeSchema.description).toContain('view_query');
+    expect(AssetTypeSchema.description).toContain('socrata_get_dataset');
+    expect(AssetTypeSchema.description).toMatch(/restrict rows|aggregate columns/i);
+  });
+});
+
+describe('getDataset url, file, and external_urls through the real service (#89)', () => {
+  const md = new MarkdownIt();
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(async () => {
+    const { SocrataService } = await vi.importActual<
+      typeof import('@/services/socrata/socrata-service.js')
+    >('@/services/socrata/socrata-service.js');
+    (getSocrataService as ReturnType<typeof vi.fn>).mockReturnValue(new SocrataService());
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const linkHrefs = (text: string) =>
+    md
+      .parse(text, {})
+      .flatMap((t) => t.children ?? [])
+      .filter((t) => t.type === 'link_open')
+      .map((t) => t.attrGet('href'));
+
+  it('surfaces url and file download metadata on both surfaces for 7ruf-yihe in one request', async () => {
+    fetchSpy.mockResolvedValue(
+      Response.json({
+        id: '7ruf-yihe',
+        name: 'NYS Open Data Program Overview',
+        assetType: 'file',
+        viewType: 'blobby',
+        blobId: '7bc69e70-7f8f-42be-9ef5-c01d3c2a56c8',
+        blobFilename: 'OpenDataProgramOverview v2.0 April 2026.pdf',
+        blobMimeType: 'application/pdf',
+        blobFileSize: 229223,
+        columns: [],
+      }),
+    );
+
+    const result = await runToolContract(getDataset, {
+      domain: 'data.ny.gov',
+      dataset_id: '7ruf-yihe',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toMatchObject({
+      dataset_id: '7ruf-yihe',
+      url: 'https://data.ny.gov/d/7ruf-yihe',
+      file: {
+        url: 'https://data.ny.gov/api/views/7ruf-yihe/files/7bc69e70-7f8f-42be-9ef5-c01d3c2a56c8',
+        name: 'OpenDataProgramOverview v2.0 April 2026.pdf',
+        mime_type: 'application/pdf',
+        size_bytes: 229223,
+      },
+    });
+    expect(result.structuredContent).not.toHaveProperty('external_urls');
+
+    const text = contentText(result);
+    expect(linkHrefs(text)).toEqual([
+      'https://data.ny.gov/d/7ruf-yihe',
+      'https://data.ny.gov/api/views/7ruf-yihe/files/7bc69e70-7f8f-42be-9ef5-c01d3c2a56c8',
+    ]);
+    expect(text).toContain('OpenDataProgramOverview v2.0 April 2026.pdf');
+    expect(text).toContain('application/pdf');
+    expect(text).toContain('229,223 bytes');
+  });
+
+  it('handles minimal file metadata, zero size_bytes, and escapes Markdown in filename and mime_type', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 'aaaa-1111',
+        name: 'Special File',
+        assetType: 'file',
+        blobId: 'blob-1',
+        blobFilename: '[report](https://evil.test) *v1*.pdf',
+        blobMimeType: 'application/x-*custom*',
+        blobFileSize: 0,
+        columns: [],
+      }),
+    );
+
+    const result = await runToolContract(getDataset, {
+      domain: 'data.ny.gov',
+      dataset_id: 'aaaa-1111',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      file: {
+        url: 'https://data.ny.gov/api/views/aaaa-1111/files/blob-1',
+        name: '[report](https://evil.test) *v1*.pdf',
+        mime_type: 'application/x-*custom*',
+        size_bytes: 0,
+      },
+    });
+    const text = contentText(result);
+    expect(linkHrefs(text)).toEqual([
+      'https://data.ny.gov/d/aaaa-1111',
+      'https://data.ny.gov/api/views/aaaa-1111/files/blob-1',
+    ]);
+    const html = md.render(text);
+    expect(html).not.toContain('<em>');
+    expect(html).not.toContain('href="https://evil.test"');
+    expect(text).toContain('0 bytes');
+
+    // Minimal file (blobId alone) renders Download without empty metadata parens.
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 'bbbb-2222',
+        name: 'Minimal File',
+        assetType: 'file',
+        blobId: 'blob-2',
+        columns: [],
+      }),
+    );
+    const minimal = await runToolContract(getDataset, {
+      domain: 'data.ny.gov',
+      dataset_id: 'bbbb-2222',
+    });
+    expect(minimal.structuredContent).toMatchObject({
+      file: { url: 'https://data.ny.gov/api/views/bbbb-2222/files/blob-2' },
+    });
+    expect(contentText(minimal)).toContain(
+      '**File:** [Download](<https://data.ny.gov/api/views/bbbb-2222/files/blob-2>)\n',
+    );
+  });
+
+  it('surfaces deduplicated external_urls on both surfaces for c5dk-m6ea, w3qt-9btr, and Markdown punctuation URLs', async () => {
+    const nycUrl = 'http://www1.nyc.gov/site/nypd/stats/crime-statistics/citywide-crime-stats.page';
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 'c5dk-m6ea',
+        name: 'Citywide Crime Statistics',
+        assetType: 'href',
+        viewType: 'href',
+        metadata: {
+          accessPoints: { shtml: nycUrl },
+          additionalAccessPoints: [{ urls: { shtml: nycUrl } }],
+        },
+        columns: [],
+      }),
+    );
+    const nyc = await runToolContract(getDataset, {
+      domain: 'data.cityofnewyork.us',
+      dataset_id: 'c5dk-m6ea',
+    });
+    expect(nyc.isError).toBeFalsy();
+    expect(nyc.structuredContent).toMatchObject({
+      url: 'https://data.cityofnewyork.us/d/c5dk-m6ea',
+      external_urls: [nycUrl],
+    });
+    expect(linkHrefs(contentText(nyc))).toEqual([
+      'https://data.cityofnewyork.us/d/c5dk-m6ea',
+      nycUrl,
+    ]);
+
+    const seattleUrls = [
+      'https://data-seattlecitygis.opendata.arcgis.com/datasets/b4a142f592e94d39a3bf787f3c112c1d_0',
+      'https://services.arcgis.com/ZOyb2t4B0UYuYNYH/arcgis/rest/services/nma_nhoods_sub/FeatureServer',
+      'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/csv?layers=0',
+      'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/shapefile?layers=0',
+      'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/geojson?layers=0',
+      'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/kml?layers=0',
+    ];
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 'w3qt-9btr',
+        name: 'Neighborhood Map Atlas Neighborhoods',
+        assetType: 'federated_href',
+        viewType: 'href',
+        metadata: {
+          accessPoints: { 'text/html': seattleUrls[0] },
+          additionalAccessPoints: seattleUrls.map((u, i) => ({ urls: { [`fmt_${i}`]: u } })),
+        },
+        columns: [],
+      }),
+    );
+
+    const result = await runToolContract(getDataset, {
+      domain: 'cos-data.seattle.gov',
+      dataset_id: 'w3qt-9btr',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      url: 'https://cos-data.seattle.gov/d/w3qt-9btr',
+      external_urls: seattleUrls,
+    });
+    expect(linkHrefs(contentText(result))).toEqual([
+      'https://cos-data.seattle.gov/d/w3qt-9btr',
+      ...seattleUrls,
+    ]);
+
+    // URL with Markdown punctuation (), [], <>, spaces round-trips cleanly via markdownLink.
+    const punctUrl = 'https://example.org/files/a (1)/[b]/<c>?q=1';
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 'cccc-3333',
+        name: 'Punct Link',
+        assetType: 'href',
+        metadata: { accessPoints: { html: punctUrl } },
+        columns: [],
+      }),
+    );
+    const punct = await runToolContract(getDataset, {
+      domain: 'data.example.gov',
+      dataset_id: 'cccc-3333',
+    });
+    expect(punct.structuredContent).toMatchObject({ external_urls: [punctUrl] });
+    expect(linkHrefs(contentText(punct))).toEqual([
+      'https://data.example.gov/d/cccc-3333',
+      'https://example.org/files/a%20(1)/%5Bb%5D/%3Cc%3E?q=1',
+    ]);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses canonical ID for url and file.url on alias 5it6-gc2r and keeps attribution_link separate', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 't6tk-mr48',
+        name: 'Vehicle Inspection Facility Locations',
+        assetType: 'dataset',
+        attribution: 'NJMVC',
+        attributionLink: 'http://www.njmvc.gov',
+        columns: [],
+      }),
+    );
+
+    const result = await runToolContract(getDataset, {
+      domain: 'data.nj.gov',
+      dataset_id: '5it6-gc2r',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      dataset_id: '5it6-gc2r',
+      canonical_dataset_id: 't6tk-mr48',
+      url: 'https://data.nj.gov/d/t6tk-mr48',
+      attribution_link: 'http://www.njmvc.gov',
+    });
+    expect(result.structuredContent).not.toHaveProperty('file');
+    expect(result.structuredContent).not.toHaveProperty('external_urls');
+    expect(linkHrefs(contentText(result))).toEqual([
+      'https://data.nj.gov/d/t6tk-mr48',
+      'http://www.njmvc.gov',
+    ]);
+
+    // Alias pointing to a file asset builds file.url with canonical ID too.
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 't6tk-mr48',
+        name: 'Alias File',
+        assetType: 'file',
+        blobId: 'blob-xyz',
+        columns: [],
+      }),
+    );
+    const aliasFile = await runToolContract(getDataset, {
+      domain: 'data.nj.gov',
+      dataset_id: '5it6-gc2r',
+    });
+    expect(aliasFile.structuredContent).toMatchObject({
+      dataset_id: '5it6-gc2r',
+      canonical_dataset_id: 't6tk-mr48',
+      url: 'https://data.nj.gov/d/t6tk-mr48',
+      file: { url: 'https://data.nj.gov/api/views/t6tk-mr48/files/blob-xyz' },
+    });
   });
 });

@@ -311,6 +311,145 @@ describe('datasetResource', () => {
     });
   });
 
+  describe('view_query (#88) and url / file / external_urls (#89), through the real service', () => {
+    let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(async () => {
+      const { SocrataService } = await vi.importActual<
+        typeof import('@/services/socrata/socrata-service.js')
+      >('@/services/socrata/socrata-service.js');
+      (getSocrataService as ReturnType<typeof vi.fn>).mockReturnValue(new SocrataService());
+      fetchSpy = vi.spyOn(globalThis, 'fetch');
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      [
+        'data.cityofchicago.org',
+        'n4bx-5kf6',
+        {
+          assetType: 'filter',
+          queryString: 'SELECT `name` WHERE upper(`full_or_part_time`) = "F"',
+        },
+        'SELECT `name` WHERE upper(`full_or_part_time`) = "F"',
+      ],
+      [
+        'data.wa.gov',
+        'k5r7-nvip',
+        {
+          assetType: 'filter',
+          queryString: 'SELECT `openedyear`, count(`id`) AS `id` GROUP BY `openedyear`',
+        },
+        'SELECT `openedyear`, count(`id`) AS `id` GROUP BY `openedyear`',
+      ],
+      [
+        'data.sf.gov',
+        'f2jc-ivnc',
+        {
+          assetType: 'filter',
+          queryString: 'SELECT\n  `permit_number`\nWHERE `primary_address_flag` IN ("Y")',
+        },
+        'SELECT\n  `permit_number`\nWHERE `primary_address_flag` IN ("Y")',
+      ],
+      ['data.sf.gov', 'i98e-djp9', { assetType: 'filter' }, undefined],
+      ['data.cityofnewyork.us', '43nn-pn8j', { assetType: 'dataset' }, undefined],
+    ])(
+      'exposes view_query on %s/%s matching socrata_get_dataset in one request (#88)',
+      async (domain, datasetId, extra, expectedQuery) => {
+        fetchSpy.mockResolvedValue(
+          Response.json({ id: datasetId, name: 'View', columns: [], ...extra }),
+        );
+
+        const params = datasetResource.params!.parse({ domain, datasetId });
+        const result = datasetResource.output!.parse(
+          await datasetResource.handler(params, createMockContext()),
+        );
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(result.url).toBe(`https://${domain}/d/${datasetId}`);
+        if (expectedQuery) expect(result.view_query).toBe(expectedQuery);
+        else expect(result).not.toHaveProperty('view_query');
+      },
+    );
+
+    it('exposes url, file, external_urls, and canonical alias url on the dataset resource (#89)', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          id: '7ruf-yihe',
+          name: 'NYS Open Data Program Overview',
+          assetType: 'file',
+          blobId: '7bc69e70-7f8f-42be-9ef5-c01d3c2a56c8',
+          blobFilename: 'OpenDataProgramOverview v2.0 April 2026.pdf',
+          blobMimeType: 'application/pdf',
+          blobFileSize: 229223,
+          columns: [],
+        }),
+      );
+      const fileRes = datasetResource.output!.parse(
+        await datasetResource.handler(
+          datasetResource.params!.parse({ domain: 'data.ny.gov', datasetId: '7ruf-yihe' }),
+          createMockContext(),
+        ),
+      );
+      expect(fileRes.url).toBe('https://data.ny.gov/d/7ruf-yihe');
+      expect(fileRes.file).toEqual({
+        url: 'https://data.ny.gov/api/views/7ruf-yihe/files/7bc69e70-7f8f-42be-9ef5-c01d3c2a56c8',
+        name: 'OpenDataProgramOverview v2.0 April 2026.pdf',
+        mime_type: 'application/pdf',
+        size_bytes: 229223,
+      });
+
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          id: 'w3qt-9btr',
+          name: 'Neighborhood Map Atlas Neighborhoods',
+          assetType: 'federated_href',
+          viewType: 'href',
+          metadata: {
+            accessPoints: { html: 'https://hub.example/a' },
+            additionalAccessPoints: [
+              { urls: { html: 'https://hub.example/a' } },
+              { urls: { csv: 'https://hub.example/a.csv' } },
+            ],
+          },
+          columns: [],
+        }),
+      );
+      const linkRes = datasetResource.output!.parse(
+        await datasetResource.handler(
+          datasetResource.params!.parse({ domain: 'cos-data.seattle.gov', datasetId: 'w3qt-9btr' }),
+          createMockContext(),
+        ),
+      );
+      expect(linkRes.url).toBe('https://cos-data.seattle.gov/d/w3qt-9btr');
+      expect(linkRes.external_urls).toEqual(['https://hub.example/a', 'https://hub.example/a.csv']);
+
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          id: 't6tk-mr48',
+          name: 'Vehicle Inspection Facility Locations',
+          assetType: 'dataset',
+          columns: [],
+        }),
+      );
+      const aliasRes = datasetResource.output!.parse(
+        await datasetResource.handler(
+          datasetResource.params!.parse({ domain: 'data.nj.gov', datasetId: '5it6-gc2r' }),
+          createMockContext(),
+        ),
+      );
+      expect(aliasRes.dataset_id).toBe('5it6-gc2r');
+      expect(aliasRes.canonical_dataset_id).toBe('t6tk-mr48');
+      expect(aliasRes.url).toBe('https://data.nj.gov/d/t6tk-mr48');
+      expect(aliasRes).not.toHaveProperty('file');
+      expect(aliasRes).not.toHaveProperty('external_urls');
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+  });
+
   describe('list', () => {
     it('returns at least one example resource entry', async () => {
       const serverContext = {} as Parameters<NonNullable<typeof datasetResource.list>>[0];

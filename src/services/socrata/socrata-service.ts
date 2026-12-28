@@ -17,6 +17,7 @@ import { getServerConfig } from '@/config/server-config.js';
 import { referencedColumns, similarColumns } from './soql-columns.js';
 import type {
   DatasetColumn,
+  DatasetFile,
   DatasetMetadata,
   DiscoveryResult,
   FindDatasetsOptions,
@@ -37,18 +38,28 @@ import { DATASET_ID_PATTERN } from './types.js';
  */
 const CALL_DEADLINE_MS = 50_000;
 
-/** Discovery API base URL (cross-portal). */
-const DISCOVERY_BASE = 'https://api.us.socrata.com/api/catalog/v1';
+/** US Discovery API base URL (default catalog; also backs unscoped searches). */
+const US_DISCOVERY_BASE = 'https://api.us.socrata.com/api/catalog/v1';
 
-/** Host of the Discovery API — its 404s mean an unindexed `domains` filter, never a missing dataset. */
-const DISCOVERY_HOST = new URL(DISCOVERY_BASE).host;
+/** European Discovery API base URL (fallback for domain-scoped searches and ID recovery). */
+const EU_DISCOVERY_BASE = 'https://api.eu.socrata.com/api/catalog/v1';
+
+/** Both Discovery catalog hosts — classified identically (never portal hosts). */
+const DISCOVERY_HOSTS: ReadonlySet<string> = new Set([
+  new URL(US_DISCOVERY_BASE).host,
+  new URL(EU_DISCOVERY_BASE).host,
+]);
+
+/** Pattern matching Discovery's explicit domain-miss detail (`"Domain not found: <domain>"`). */
+const DISCOVERY_DOMAIN_NOT_FOUND = /^Domain not found(?::|\s|$)/i;
 
 /**
- * Budget for the best-effort Discovery `?ids=` lookup on a dataset not_found,
- * or on a not_tabular asset (SODA's non-tabular 403, or a row answer with no
- * fields). One attempt, outside `withRetry` — the lookup only runs on a
- * request that has already failed (live: 0.33–1.5 s per call), so it must
- * never add more than this. The call's deadline caps it further.
+ * Shared budget for the best-effort Discovery `?ids=` lookup across US and
+ * (when US returns an empty 200) EU on a dataset not_found, or on a
+ * not_tabular asset (SODA's non-tabular 403, or a row answer with no fields).
+ * One attempt per catalog, outside `withRetry` — the lookup only runs on a
+ * request that has already failed (live: 0.1–1.5 s), so US and EU combined
+ * must never add more than this. The call's deadline caps it further.
  */
 const DISCOVERY_LOOKUP_TIMEOUT_MS = 2_500;
 
@@ -85,24 +96,32 @@ const HOSTNAME_PATTERN =
 const SODA_POSITION_ECHO = /;\s*position: Map\([\s\S]*$/;
 
 /** Prefix of Socrata's system computed-region columns — geospatial join artifacts. */
-const COMPUTED_REGION_PREFIX = ':@computed_region_';
+export const COMPUTED_REGION_PREFIX = ':@computed_region_';
+
+type DiscoveryCatalog = 'us' | 'eu';
+
+type KnownPortal = Omit<PortalEntry, 'datasetCount'> & {
+  /** Discovery catalog that indexes this portal. Defaults to `'us'`. */
+  catalog?: DiscoveryCatalog;
+};
 
 /**
  * Curated list of well-known Socrata portals.
  * The Discovery API no longer exposes a /domains listing endpoint (returns 404),
  * so membership is static; per-portal dataset counts are fetched live from the
- * catalog endpoint and TTL-cached (see the portal-count cache below).
+ * portal's Discovery catalog (US or EU) and TTL-cached (see the portal-count
+ * cache below).
  *
- * Every domain is a live Discovery-catalog member — verified 2026-09-22 via
+ * Every domain is a live Discovery-catalog member — verified 2026-12-28 via
  * `?domains=<domain>&search_context=<domain>&only=dataset&limit=0` returning
- * 200 with a resultSetSize (the same scope {@link discoveryScope} builds). A
- * zero count is honest signal (the portal exposes no dataset-type assets to
- * the catalog), not a dead portal; a 404 "Domain not found" is a dead one.
- * Each entry is the host the portal serves SODA from without a redirect
- * (`data.sfgov.org` 301s to `data.sf.gov`). Re-verify with the same probe
- * before changing membership.
+ * 200 with a resultSetSize (the same scope {@link discoveryScope} builds) and
+ * direct SODA access without off-host redirect. A zero count is honest signal
+ * (the portal exposes no dataset-type assets to the catalog), not a dead
+ * portal; a 404 "Domain not found" is a dead one. Each entry is the host the
+ * portal serves SODA from without a redirect (`data.sfgov.org` 301s to
+ * `data.sf.gov`). Re-verify with the same probe before changing membership.
  */
-const KNOWN_PORTALS: ReadonlyArray<Omit<PortalEntry, 'datasetCount'>> = [
+const KNOWN_PORTALS: ReadonlyArray<KnownPortal> = [
   // Cities
   { domain: 'data.cityofnewyork.us', organization: 'City of New York' },
   { domain: 'data.cityofchicago.org', organization: 'City of Chicago' },
@@ -121,33 +140,83 @@ const KNOWN_PORTALS: ReadonlyArray<Omit<PortalEntry, 'datasetCount'>> = [
   { domain: 'data.brla.gov', organization: 'City of Baton Rouge, LA' },
   { domain: 'data.norfolk.gov', organization: 'City of Norfolk, VA' },
   { domain: 'data.mesaaz.gov', organization: 'City of Mesa, AZ' },
+  { domain: 'data.bloomington.in.gov', organization: 'City of Bloomington, IN' },
+  { domain: 'data.buffalony.gov', organization: 'City of Buffalo, NY' },
+  { domain: 'data.everettwa.gov', organization: 'City of Everett, WA' },
   // States
   { domain: 'data.ny.gov', organization: 'State of New York' },
+  { domain: 'health.data.ny.gov', organization: 'New York State Department of Health' },
   { domain: 'data.texas.gov', organization: 'State of Texas' },
   { domain: 'data.wa.gov', organization: 'State of Washington' },
   { domain: 'data.colorado.gov', organization: 'State of Colorado' },
   { domain: 'data.oregon.gov', organization: 'State of Oregon' },
   { domain: 'data.ct.gov', organization: 'State of Connecticut' },
   { domain: 'data.illinois.gov', organization: 'State of Illinois' },
-  { domain: 'data.michigan.gov', organization: 'State of Michigan' },
   { domain: 'opendata.maryland.gov', organization: 'State of Maryland' },
   { domain: 'data.pa.gov', organization: 'Commonwealth of Pennsylvania' },
   { domain: 'data.nj.gov', organization: 'State of New Jersey' },
   { domain: 'data.delaware.gov', organization: 'State of Delaware' },
   { domain: 'data.vermont.gov', organization: 'State of Vermont' },
   { domain: 'data.mo.gov', organization: 'State of Missouri' },
-  // Counties
+  { domain: 'healthdata.tn.gov', organization: 'State of Tennessee Department of Health' },
+  // Counties & regional
   { domain: 'data.kingcounty.gov', organization: 'King County, WA' },
+  { domain: 'open.piercecountywa.gov', organization: 'Pierce County, WA' },
   { domain: 'datacatalog.cookcountyil.gov', organization: 'Cook County, IL' },
   { domain: 'data.montgomerycountymd.gov', organization: 'Montgomery County, MD' },
   { domain: 'data.sccgov.org', organization: 'County of Santa Clara, CA' },
+  { domain: 'data.ramseycountymn.gov', organization: 'Ramsey County, MN' },
+  {
+    domain: 'data.bayareametro.gov',
+    organization: 'Metropolitan Transportation Commission (Bay Area Metro)',
+  },
   // Federal agencies
   { domain: 'data.cdc.gov', organization: 'Centers for Disease Control and Prevention' },
   { domain: 'data.energystar.gov', organization: 'U.S. EPA ENERGY STAR' },
+  { domain: 'data.transportation.gov', organization: 'U.S. Department of Transportation' },
+  { domain: 'data.bts.gov', organization: 'Bureau of Transportation Statistics' },
   // Canada
   { domain: 'data.edmonton.ca', organization: 'City of Edmonton' },
   { domain: 'data.calgary.ca', organization: 'City of Calgary' },
+  { domain: 'gnb.socrata.com', organization: 'Government of New Brunswick' },
+  { domain: 'data.novascotia.ca', organization: 'Province of Nova Scotia' },
+  { domain: 'data.winnipeg.ca', organization: 'City of Winnipeg' },
+  // International (US catalog)
+  { domain: 'www.datos.gov.co', organization: 'Government of Colombia (Datos Abiertos)' },
+  { domain: 'www.data.act.gov.au', organization: 'Australian Capital Territory' },
+  // Europe (EU catalog)
+  { domain: 'www.dati.lombardia.it', organization: 'Regione Lombardia', catalog: 'eu' },
+  {
+    domain: 'hub.dati.lombardia.it',
+    organization: 'Regione Lombardia (Open Data Hub)',
+    catalog: 'eu',
+  },
+  {
+    domain: 'analisi.transparenciacatalunya.cat',
+    organization: 'Generalitat de Catalunya',
+    catalog: 'eu',
+  },
+  {
+    domain: 'www.dati.friuliveneziagiulia.it',
+    organization: 'Regione Autonoma Friuli Venezia Giulia',
+    catalog: 'eu',
+  },
+  {
+    domain: 'cohesiondata.ec.europa.eu',
+    organization: 'European Commission (Cohesion Open Data)',
+    catalog: 'eu',
+  },
+  { domain: 'opendata.camden.gov.uk', organization: 'London Borough of Camden', catalog: 'eu' },
+  {
+    domain: 'opendata.rdw.nl',
+    organization: 'RDW (Netherlands Vehicle Authority)',
+    catalog: 'eu',
+  },
+  { domain: 'data.cdp.net', organization: 'CDP (Carbon Disclosure Project)', catalog: 'eu' },
 ];
+
+/** Number of curated portals in {@link KNOWN_PORTALS}. */
+export const KNOWN_PORTAL_COUNT = KNOWN_PORTALS.length;
 
 /**
  * Discovery-catalog domain aliases. A few portals keep a public vanity domain
@@ -252,6 +321,34 @@ function sodaFields(headers: Headers): string[] | undefined {
 }
 
 /**
+ * Map `/api/views/<id>.json` `dataTypeName` values that differ from SODA
+ * `X-SODA2-Types` / SoQL cast names into the `X-SODA2-Types` vocabulary.
+ */
+const VIEWS_TYPE_NORMALIZATION: ReadonlyMap<string, string> = new Map([
+  ['calendar_date', 'floating_timestamp'],
+  ['checkbox', 'boolean'],
+]);
+
+/**
+ * The SODA field types from a validated `/api/views/<id>.json` body, keyed by
+ * non-`:` `fieldName` and normalized to the `X-SODA2-Types` vocabulary
+ * ({@link VIEWS_TYPE_NORMALIZATION}). Undefined when no usable columns exist.
+ */
+function parseViewsFieldTypes(body: unknown): Map<string, string> | undefined {
+  if (!isRecord(body) || !Array.isArray(body.columns)) return;
+  const map = new Map<string, string>();
+  for (const entry of body.columns) {
+    if (!isRecord(entry)) continue;
+    const fieldName = nonBlankString(entry.fieldName);
+    if (!fieldName || fieldName.startsWith(':')) continue;
+    const rawType =
+      nonBlankString(entry.dataTypeName) ?? nonBlankString(entry.renderTypeName) ?? 'text';
+    map.set(fieldName, VIEWS_TYPE_NORMALIZATION.get(rawType) ?? rawType);
+  }
+  return map.size > 0 ? map : undefined;
+}
+
+/**
  * The SODA type of each field a `/resource` response returned, from its
  * `X-SODA2-Fields` / `X-SODA2-Types` headers (JSON string arrays, index-aligned).
  * Undefined when either header is missing, is not a string array, or the two
@@ -267,6 +364,78 @@ function parseFieldTypes(headers: Headers): Map<string, string> | undefined {
 /** A string with non-whitespace content, else undefined — an optional upstream label. */
 function nonBlankString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+/** Discovery API catalog truncation ceiling for `resource.description`. */
+const DISCOVERY_DESCRIPTION_LIMIT = 4_000;
+
+/**
+ * Validate an upstream HTTP(S) URL for safe emission in output and Markdown
+ * links. Rejects non-strings, CR/LF/TAB characters (which WHATWG `URL.parse`
+ * silently strips), non-http(s) schemes, schemeless forms (`https:host`), and
+ * any userinfo or credentials (`user:pass@`, `user@`, `:@`) in the authority.
+ */
+function validHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || /[\r\n\t]/.test(value)) return;
+  const trimmed = value.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return;
+  const parsed = URL.parse(trimmed);
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return;
+  if (parsed.username !== '' || parsed.password !== '') return;
+  const authority = trimmed.slice(parsed.protocol.length + 2).split(/[/?#]/, 1)[0] ?? '';
+  if (authority.includes('@')) return;
+  return trimmed;
+}
+
+/** Direct file download metadata from a views record when `blobId` is nonblank. */
+function datasetFile(
+  host: string,
+  canonicalId: string,
+  raw: Record<string, unknown>,
+): DatasetFile | undefined {
+  const blobId = nonBlankString(raw.blobId)?.trim();
+  if (!blobId) return;
+  const url = validHttpUrl(
+    `https://${host}/api/views/${encodeURIComponent(canonicalId)}/files/${encodeURIComponent(blobId)}`,
+  );
+  if (!url) return;
+  const name = nonBlankString(raw.blobFilename);
+  const mimeType = nonBlankString(raw.blobMimeType);
+  const rawSize = toFiniteNumber(raw.blobFileSize);
+  const sizeBytes = rawSize !== undefined && rawSize >= 0 ? rawSize : undefined;
+  return {
+    url,
+    ...(name ? { name } : {}),
+    ...(mimeType ? { mimeType } : {}),
+    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+  };
+}
+
+/**
+ * Collect deduplicated HTTP(S) external URLs for a link asset (`href` /
+ * `federated_href`), reading `metadata.accessPoints` followed by each
+ * `metadata.additionalAccessPoints[].urls` map in first-seen order.
+ */
+function externalUrls(metadata: unknown): string[] | undefined {
+  if (!isRecord(metadata)) return;
+  const seen = new Set<string>();
+  const collect = (map: unknown) => {
+    if (!isRecord(map)) return;
+    for (const value of Object.values(map)) {
+      const url = validHttpUrl(value);
+      if (url) seen.add(url);
+    }
+  };
+  if (Object.hasOwn(metadata, 'accessPoints')) collect(metadata.accessPoints);
+  if (
+    Object.hasOwn(metadata, 'additionalAccessPoints') &&
+    Array.isArray(metadata.additionalAccessPoints)
+  ) {
+    for (const entry of metadata.additionalAccessPoints) {
+      if (isRecord(entry) && Object.hasOwn(entry, 'urls')) collect(entry.urls);
+    }
+  }
+  return seen.size > 0 ? [...seen] : undefined;
 }
 
 /** Portal labels are identifiers. New York publishes both "See Also" and "See Also ". */
@@ -305,6 +474,10 @@ interface CatalogRecord {
   /** `resource.parent_fxf`: the assets this one is built from. */
   parentDatasetIds?: string[];
 }
+
+/** Single-catalog `?ids=` probe outcome: distinguishes an honest miss (`empty`) from a failure (`failed`). */
+type CatalogLookupOutcome =
+  { status: 'found'; record: CatalogRecord } | { status: 'empty' } | { status: 'failed' };
 
 /**
  * True for an error body the SODA API itself wrote: a `message` plus `error: true`
@@ -369,6 +542,33 @@ function datasetMetadata(datasetId: string): ExpectedBody {
     },
     sameHostReason: 'not_found',
   };
+}
+
+/** Discovery catalog search response: same host and a `results` array. */
+const DISCOVERY_CATALOG: ExpectedBody = {
+  describe: 'a Discovery catalog response',
+  matches: (body, sameHost) => sameHost && isRecord(body) && Array.isArray(body.results),
+  sameHostReason: 'unknown_domain',
+};
+
+/**
+ * Wait for a shared in-flight promise while respecting this caller's own
+ * `AbortSignal` — rejecting promptly if this caller aborts without cancelling
+ * the shared work, and removing the listener once either side settles.
+ */
+async function awaitWithSignal(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([promise, aborted]);
+    signal.throwIfAborted();
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /**
@@ -623,10 +823,10 @@ export class SocrataService {
       response = await fetch(url, { headers: this.buildHeaders(), signal });
     } catch (err) {
       // ENOTFOUND is DNS saying the name does not exist — deterministic,
-      // unlike EAI_AGAIN (resolver unavailable) or a reset connection. The
+      // unlike EAI_AGAIN (resolver unavailable) or a reset connection. A
       // Discovery host failing to resolve means this server's own network
       // is down, so that stays transient.
-      if (host !== DISCOVERY_HOST && fetchErrorCode(err) === 'ENOTFOUND') {
+      if (!DISCOVERY_HOSTS.has(host) && fetchErrorCode(err) === 'ENOTFOUND') {
         throw notFound(
           `The request to ${host} failed DNS resolution (ENOTFOUND): no server answers at that hostname.`,
           { host, reason: 'unknown_domain' },
@@ -720,27 +920,29 @@ export class SocrataService {
         );
       }
       if (response.status === 404) {
-        if (host === DISCOVERY_HOST) {
-          throw await classifiedHttpError(
-            errorResponse,
-            `The Socrata Discovery catalog does not index the requested domain${detail ? ` (${detail})` : ''}.`,
-            { host, reason: 'unknown_domain' },
-          );
-        }
-        if (!sodaBody) {
+        if (DISCOVERY_HOSTS.has(host)) {
+          if (detail && DISCOVERY_DOMAIN_NOT_FOUND.test(detail)) {
+            throw await classifiedHttpError(
+              errorResponse,
+              `The Socrata Discovery catalog does not index the requested domain (${detail}).`,
+              { host, reason: 'unknown_domain' },
+            );
+          }
+        } else if (!sodaBody) {
           throw await classifiedHttpError(
             errorResponse,
             `${host} does not look like a Socrata portal: its API answered HTTP 404 without a Socrata error body.`,
             { host, reason: 'unknown_domain' },
           );
+        } else {
+          throw await classifiedHttpError(
+            errorResponse,
+            `Socrata returned HTTP 404 from ${host}${detail ? `: ${detail}` : '.'}`,
+            { host, reason: 'not_found' },
+          );
         }
-        throw await classifiedHttpError(
-          errorResponse,
-          `Socrata returned HTTP 404 from ${host}${detail ? `: ${detail}` : '.'}`,
-          { host, reason: 'not_found' },
-        );
       }
-      if (response.status === 403 && !sodaBody && host !== DISCOVERY_HOST) {
+      if (response.status === 403 && !sodaBody && !DISCOVERY_HOSTS.has(host)) {
         // A gateway in front of the portal answered, not the SODA API
         // (live: data.cityofberkeley.info returns this for any dataset ID it
         // does not serve, and 200 for real ones). Whether the ID or the host
@@ -761,7 +963,7 @@ export class SocrataService {
     const finalHost = response.url ? new URL(response.url).host : host;
     const body = parseJsonBody(await response.text());
     if (body === undefined) {
-      if (finalHost !== host) {
+      if (finalHost !== host && !DISCOVERY_HOSTS.has(host)) {
         throw notFound(
           `${host} does not look like a Socrata portal: the request was redirected to ${finalHost}, which answered with a non-JSON page.`,
           { host, redirectedTo: finalHost, reason: 'unknown_domain' },
@@ -769,10 +971,16 @@ export class SocrataService {
       }
       throw serviceUnavailable(
         'Socrata API returned a non-JSON response — likely rate-limited or endpoint unavailable.',
-        { host },
+        { host, ...(finalHost !== host ? { redirectedTo: finalHost } : {}) },
       );
     }
     if (expected && !expected.matches(body, finalHost === host)) {
+      if (DISCOVERY_HOSTS.has(host)) {
+        throw serviceUnavailable(
+          `Socrata Discovery API (${host}) did not answer with ${expected.describe}.`,
+          { host, ...(finalHost !== host ? { redirectedTo: finalHost } : {}) },
+        );
+      }
       if (finalHost !== host) {
         throw notFound(
           `${host} does not look like a Socrata portal: the request was redirected to ${finalHost}, which did not answer with ${expected.describe}.`,
@@ -895,6 +1103,7 @@ export class SocrataService {
     read: (response: Response) => Promise<R | undefined>,
     failure: { message: string; datasetId: string },
   ): Promise<R | undefined> {
+    ctx.signal.throwIfAborted();
     const boundMs = Math.min(capMs, this.remainingMs(ctx));
     if (boundMs === 0) return;
     // A manual timer rather than AbortSignal.timeout: fake timers drive it in tests.
@@ -933,66 +1142,172 @@ export class SocrataService {
   }
 
   /**
-   * The SODA type of every field of a dataset — also its SoQL cast name — from
-   * one bare `$limit=0` row request's `X-SODA2-Fields` / `X-SODA2-Types`
-   * headers ({@link parseFieldTypes}). The request carries no clauses, so a
-   * query the portal rejected cannot fail it. Undefined when it fails, or its
-   * headers are missing or unpaired.
+   * Best-effort field-type lookup from `/api/views/<id>.json` when SODA omits
+   * `X-SODA2-Fields` / `X-SODA2-Types` headers on wide tables: one bounded
+   * attempt outside `withRetry`, validated against {@link datasetMetadata} so
+   * same-host alias records count while off-host redirects or non-Socrata JSON
+   * resolve `undefined`. Caller cancellation is rethrown.
    */
-  private readFieldTypes(
+  fetchViewsFieldTypes(
     domain: string,
     datasetId: string,
     ctx: Context,
+    capMs = FIELD_TYPE_READ_TIMEOUT_MS,
   ): Promise<Map<string, string> | undefined> {
-    const url = new URL(`https://${domain}/resource/${datasetId}.json`);
-    url.searchParams.set('$limit', '0');
+    if (!DATASET_ID_PATTERN.test(datasetId)) return Promise.resolve(undefined);
+    const host = normalizeDomain(domain);
+    const url = `https://${host}/api/views/${datasetId}.json`;
+    const validator = datasetMetadata(datasetId);
     return this.sideRequest(
-      url.toString(),
-      FIELD_TYPE_READ_TIMEOUT_MS,
+      url,
+      capMs,
       ctx,
       async (response) => {
-        if (!response.ok) return;
-        const fieldTypes = parseFieldTypes(response.headers);
-        // The headers are the answer; the `[]` body is released unread.
-        await response.body?.cancel();
-        return fieldTypes;
+        if (!response.ok) {
+          await response.body?.cancel();
+          return;
+        }
+        const finalHost = response.url ? new URL(response.url).host : host;
+        const body = parseJsonBody(await response.text());
+        if (!validator.matches(body, finalHost === host)) return;
+        return parseViewsFieldTypes(body);
       },
-      { message: 'Field-type read failed', datasetId },
+      { message: 'Views field-type lookup failed', datasetId },
     );
   }
 
   /**
-   * Best-effort Discovery `?ids=` lookup of the catalog record for a dataset
-   * ID: the portal that catalogs it, its asset type, and the assets it is
-   * built from. One {@link sideRequest} under {@link DISCOVERY_LOOKUP_TIMEOUT_MS};
-   * any failure (timeout, 429, 5xx, malformed body, network) resolves
-   * `undefined` so the caller's original failure stands unchanged. The
-   * caller's cancellation is rethrown.
+   * The SODA type of every field of a dataset — also its SoQL cast name — from
+   * one bare `$limit=0` row request's `X-SODA2-Fields` / `X-SODA2-Types`
+   * headers ({@link parseFieldTypes}). The request carries no clauses, so a
+   * query the portal rejected cannot fail it. When `$limit=0` answers HTTP 200
+   * with a JSON row array but omits or corrupts those headers (wide datasets),
+   * falls back once to {@link fetchViewsFieldTypes} within the remainder of the
+   * shared {@link FIELD_TYPE_READ_TIMEOUT_MS} budget. Undefined when the read
+   * fails, returns non-200 or non-array HTML, or neither source yields columns.
    */
-  private lookupCatalogRecord(datasetId: string, ctx: Context): Promise<CatalogRecord | undefined> {
-    const params = new URLSearchParams({ ids: datasetId, limit: '1' });
-    return this.sideRequest(
-      `${DISCOVERY_BASE}?${params.toString()}`,
-      DISCOVERY_LOOKUP_TIMEOUT_MS,
+  private async readFieldTypes(
+    domain: string,
+    datasetId: string,
+    ctx: Context,
+  ): Promise<Map<string, string> | undefined> {
+    const startedAt = Date.now();
+    const url = new URL(`https://${domain}/resource/${datasetId}.json`);
+    url.searchParams.set('$limit', '0');
+    type BareReadOutcome =
+      | { status: 'headers'; fieldTypes: Map<string, string> }
+      | { status: 'headerless' }
+      | { status: 'failed' };
+    const outcome = await this.sideRequest<BareReadOutcome>(
+      url.toString(),
+      FIELD_TYPE_READ_TIMEOUT_MS,
       ctx,
       async (response) => {
-        if (!response.ok) return;
-        const raw = (await response.json()) as {
-          results?: { resource?: Record<string, unknown>; metadata?: { domain?: unknown } }[];
-        };
-        const record = raw.results?.[0];
-        if (!record) return;
-        const domain = nonBlankString(record.metadata?.domain);
-        const assetType = nonBlankString(record.resource?.type);
-        const parentDatasetIds = catalogParentIds(record.resource?.parent_fxf);
+        if (!response.ok) {
+          await response.body?.cancel();
+          return { status: 'failed' };
+        }
+        const fieldTypes = parseFieldTypes(response.headers);
+        if (fieldTypes) {
+          // The headers are the answer; the `[]` body is released unread.
+          await response.body?.cancel();
+          return { status: 'headers', fieldTypes };
+        }
+        // Only fall back to `/api/views` for an actual SODA JSON row array,
+        // never for an HTML gateway 200 page.
+        return ROW_ARRAY.matches(parseJsonBody(await response.text()))
+          ? { status: 'headerless' }
+          : { status: 'failed' };
+      },
+      { message: 'Field-type read failed', datasetId },
+    );
+    if (outcome?.status === 'headers') return outcome.fieldTypes;
+    if (outcome?.status !== 'headerless') return;
+    const remainingBudget = Math.max(0, FIELD_TYPE_READ_TIMEOUT_MS - (Date.now() - startedAt));
+    if (remainingBudget === 0) return;
+    return this.fetchViewsFieldTypes(domain, datasetId, ctx, remainingBudget);
+  }
+
+  /**
+   * Probe one Discovery catalog (`base`) for a dataset ID via `?ids=<id>&limit=1`,
+   * distinguishing a found record, an honest HTTP 200 empty `results` array,
+   * and any transport/HTTP/shape failure.
+   */
+  private async probeCatalogRecord(
+    base: string,
+    datasetId: string,
+    budgetMs: number,
+    ctx: Context,
+  ): Promise<CatalogLookupOutcome> {
+    const params = new URLSearchParams({ ids: datasetId, limit: '1' });
+    const outcome = await this.sideRequest<CatalogLookupOutcome>(
+      `${base}?${params.toString()}`,
+      budgetMs,
+      ctx,
+      async (response) => {
+        if (response.status !== 200) {
+          await response.body?.cancel();
+          return { status: 'failed' };
+        }
+        const raw = (await response.json()) as unknown;
+        if (!isRecord(raw) || !Array.isArray(raw.results)) return { status: 'failed' };
+        if (raw.results.length === 0) return { status: 'empty' };
+        const first = raw.results[0];
+        if (!isRecord(first)) return { status: 'failed' };
+        const resource = isRecord(first.resource) ? first.resource : undefined;
+        const metadata = isRecord(first.metadata) ? first.metadata : undefined;
+        const domain = nonBlankString(metadata?.domain);
+        const assetType = nonBlankString(resource?.type);
+        const parentDatasetIds = catalogParentIds(resource?.parent_fxf);
         return {
-          ...(domain ? { domain } : {}),
-          ...(assetType ? { assetType } : {}),
-          ...(parentDatasetIds ? { parentDatasetIds } : {}),
+          status: 'found',
+          record: {
+            ...(domain ? { domain } : {}),
+            ...(assetType ? { assetType } : {}),
+            ...(parentDatasetIds ? { parentDatasetIds } : {}),
+          },
         };
       },
       { message: 'Discovery dataset-ID lookup failed', datasetId },
     );
+    return outcome ?? { status: 'failed' };
+  }
+
+  /**
+   * Best-effort two-stage Discovery `?ids=` lookup of the catalog record for a
+   * dataset ID: the portal that catalogs it, its asset type, and the assets it
+   * is built from. Queries the US catalog first; consults the European catalog
+   * only when US returned HTTP 200 with an empty `results` array, sharing one
+   * {@link DISCOVERY_LOOKUP_TIMEOUT_MS} budget (capped by the call's remaining
+   * deadline). Any failure (timeout, 429, 5xx, malformed body, network) stops
+   * immediately and resolves `undefined` so the caller's original failure
+   * stands unchanged. The caller's cancellation is rethrown.
+   */
+  private async lookupCatalogRecord(
+    datasetId: string,
+    ctx: Context,
+  ): Promise<CatalogRecord | undefined> {
+    const lookupDeadline =
+      Date.now() + Math.min(DISCOVERY_LOOKUP_TIMEOUT_MS, this.remainingMs(ctx));
+    const remainingLookupMs = () =>
+      Math.max(0, Math.min(lookupDeadline - Date.now(), this.remainingMs(ctx)));
+
+    const us = await this.probeCatalogRecord(
+      US_DISCOVERY_BASE,
+      datasetId,
+      remainingLookupMs(),
+      ctx,
+    );
+    if (us.status === 'found') return us.record;
+    if (us.status === 'failed') return;
+
+    const eu = await this.probeCatalogRecord(
+      EU_DISCOVERY_BASE,
+      datasetId,
+      remainingLookupMs(),
+      ctx,
+    );
+    return eu.status === 'found' ? eu.record : undefined;
   }
 
   /**
@@ -1073,7 +1388,8 @@ export class SocrataService {
   }
 
   /**
-   * Search for datasets across all portals or scoped to one domain.
+   * Search for datasets across the US Discovery catalog or scoped to one domain
+   * (falling back to the EU Discovery catalog on US 404 "Domain not found").
    * Uses the Socrata Discovery API. Each category and tag is its own
    * `categories` / `tags` param, which Discovery ORs; a comma-joined
    * `categories` value reads as one category name and matches nothing.
@@ -1098,13 +1414,29 @@ export class SocrataService {
     params.set('limit', String(opts.limit ?? 10));
     if (opts.offset) params.set('offset', String(opts.offset));
 
-    const url = `${DISCOVERY_BASE}?${params.toString()}`;
-    ctx.log.debug('Discovery API search', { url: url.slice(0, 300) });
+    const queryString = params.toString();
+    const usUrl = `${US_DISCOVERY_BASE}?${queryString}`;
+    ctx.log.debug('Discovery API search', { url: usUrl.slice(0, 300) });
 
-    const raw = await this.fetchJson<{
-      results: unknown[];
-      resultSetSize: number;
-    }>(url, ctx);
+    type RawDiscoveryResponse = { results: unknown[]; resultSetSize: number };
+    let raw: RawDiscoveryResponse;
+    try {
+      raw = await this.fetchJson<RawDiscoveryResponse>(usUrl, ctx, DISCOVERY_CATALOG);
+    } catch (err) {
+      ctx.signal.throwIfAborted();
+      if (
+        opts.domain &&
+        err instanceof McpError &&
+        err.data?.reason === 'unknown_domain' &&
+        err.data?.status === 404
+      ) {
+        const euUrl = `${EU_DISCOVERY_BASE}?${queryString}`;
+        ctx.log.debug('Discovery API EU fallback search', { url: euUrl.slice(0, 300) });
+        raw = await this.fetchJson<RawDiscoveryResponse>(euUrl, ctx, DISCOVERY_CATALOG);
+      } else {
+        throw err;
+      }
+    }
 
     const results = (raw.results ?? []).map((r): DiscoveryResult => {
       const item = r as Record<string, unknown>;
@@ -1114,16 +1446,24 @@ export class SocrataService {
 
       const id = String(resource.id ?? '');
       const domainCname = String(metadata.domain ?? '');
+      const permalink = validHttpUrl(item.permalink);
       const assetType = nonBlankString(resource.type);
       const parentDatasetIds = catalogParentIds(resource.parent_fxf);
+      // Measure the raw Discovery string before any trimming or formatting so a
+      // 4,000-char slice ending in whitespace still surfaces the truncation flag.
+      const descriptionMayBeTruncated =
+        typeof resource.description === 'string' &&
+        resource.description.length === DISCOVERY_DESCRIPTION_LIMIT;
 
       return {
         datasetId: id,
         domain: domainCname,
+        ...(permalink ? { url: permalink } : {}),
         name: String(resource.name ?? ''),
         ...(assetType ? { assetType } : {}),
         ...(parentDatasetIds ? { parentDatasetIds } : {}),
         ...(resource.description ? { description: String(resource.description) } : {}),
+        ...(descriptionMayBeTruncated ? { descriptionMayBeTruncated: true } : {}),
         ...(classification.domain_category
           ? { category: String(classification.domain_category) }
           : {}),
@@ -1202,21 +1542,32 @@ export class SocrataService {
       .filter((c): c is DatasetColumn => c !== null);
 
     const { rowCount, rowCountSource } = deriveRowCount(raw, rawColumns);
+    // datasetMetadata() accepted it, so `raw.id` is a four-by-four from this host.
+    const canonicalId = String(raw.id);
     const assetType = nonBlankString(raw.assetType);
     const attribution = nonBlankString(raw.attribution);
     const attributionLink = nonBlankString(raw.attributionLink);
     const customMetadata = customFields(raw.metadata);
+    const viewQuery = nonBlankString(raw.queryString);
+    const pageUrl = validHttpUrl(`https://${host}/d/${encodeURIComponent(canonicalId)}`);
+    const file = datasetFile(host, canonicalId, raw);
+    const isLinkAsset =
+      assetType === 'href' || assetType === 'federated_href' || raw.viewType === 'href';
+    const links = isLinkAsset ? externalUrls(raw.metadata) : undefined;
 
     return {
       datasetId,
-      // datasetMetadata() accepted it, so a differing `id` is a four-by-four from this host.
-      ...(raw.id !== datasetId ? { canonicalDatasetId: String(raw.id) } : {}),
+      ...(canonicalId !== datasetId ? { canonicalDatasetId: canonicalId } : {}),
       domain: host,
+      ...(pageUrl ? { url: pageUrl } : {}),
       name: String(raw.name ?? ''),
       ...(attribution ? { attribution } : {}),
       ...(attributionLink ? { attributionLink } : {}),
       ...(customMetadata ? { customMetadata } : {}),
       ...(assetType ? { assetType } : {}),
+      ...(file ? { file } : {}),
+      ...(links ? { externalUrls: links } : {}),
+      ...(viewQuery ? { viewQuery } : {}),
       ...(raw.description ? { description: String(raw.description) } : {}),
       ...(raw.category ? { category: String(raw.category) } : {}),
       tags: Array.isArray(raw.tags) ? (raw.tags as string[]) : [],
@@ -1396,10 +1747,14 @@ export class SocrataService {
     if (Date.now() >= portalCountsNextRefreshAt) {
       if (portalCountsRefresh) {
         // Another call is already warming the cache: wait for it rather than
-        // asking again. Its deadline started first, so it bounds this wait.
-        // If that call's cancellation ends it, this call serves the counts
-        // resolved so far (null for the rest) instead of that failure.
-        await portalCountsRefresh.catch(() => ctx.signal.throwIfAborted());
+        // asking again, while honoring this caller's own abort immediately.
+        // If the leading call's cancellation ends the refresh, this call
+        // serves the counts resolved so far (null for the rest) instead of
+        // inheriting that failure.
+        await awaitWithSignal(
+          portalCountsRefresh.catch(() => {}),
+          ctx.signal,
+        );
       } else {
         portalCountsRefresh = this.refreshPortalCounts(ctx).finally(() => {
           portalCountsRefresh = undefined;
@@ -1407,15 +1762,17 @@ export class SocrataService {
         await portalCountsRefresh;
       }
     }
-    return KNOWN_PORTALS.map((p) => ({
-      ...p,
-      datasetCount: portalCounts.get(p.domain) ?? null,
+    return KNOWN_PORTALS.map(({ domain, organization }) => ({
+      domain,
+      ...(organization ? { organization } : {}),
+      datasetCount: portalCounts.get(domain) ?? null,
     }));
   }
 
   /**
    * Warm the portal-count cache: one `limit=0` Discovery catalog query per
-   * known domain (`resultSetSize` is the count of dataset-type assets).
+   * known domain (`resultSetSize` is the count of dataset-type assets), routed
+   * directly to each portal's catalog (US or EU).
    * Per-domain failures are logged and skipped — last-known-good values are
    * retained. A refresh that resolves nothing schedules a short retry instead
    * of holding an empty cache for the full TTL. The call's deadline stops the
@@ -1423,17 +1780,19 @@ export class SocrataService {
    * the cache due for the next call. Caller cancellation fails it.
    */
   private async refreshPortalCounts(ctx: Context): Promise<void> {
-    const domains = KNOWN_PORTALS.map((p) => p.domain);
-    ctx.log.info('Refreshing portal dataset counts', { domains: domains.length });
+    ctx.log.info('Refreshing portal dataset counts', { domains: KNOWN_PORTALS.length });
 
     let fetched = 0;
     let expired = false;
-    for (let i = 0; i < domains.length && !expired; i += PORTAL_COUNT_CONCURRENCY) {
-      const chunk = domains.slice(i, i + PORTAL_COUNT_CONCURRENCY);
+    for (let i = 0; i < KNOWN_PORTALS.length && !expired; i += PORTAL_COUNT_CONCURRENCY) {
+      const chunk = KNOWN_PORTALS.slice(i, i + PORTAL_COUNT_CONCURRENCY);
       await Promise.all(
-        chunk.map(async (domain) => {
+        chunk.map(async (portal) => {
           try {
-            portalCounts.set(domain, await this.fetchPortalDatasetCount(domain, ctx));
+            portalCounts.set(
+              portal.domain,
+              await this.fetchPortalDatasetCount(portal.domain, portal.catalog ?? 'us', ctx),
+            );
             fetched++;
           } catch (err) {
             ctx.signal.throwIfAborted();
@@ -1442,7 +1801,7 @@ export class SocrataService {
               return;
             }
             ctx.log.warning('Portal dataset count fetch failed', {
-              domain,
+              domain: portal.domain,
               error: String(err),
             });
           }
@@ -1453,7 +1812,7 @@ export class SocrataService {
     if (expired) {
       ctx.log.warning("Portal dataset count refresh stopped at the call's deadline", {
         fetched,
-        unrefreshed: domains.length - fetched,
+        unrefreshed: KNOWN_PORTALS.length - fetched,
       });
       return;
     }
@@ -1462,19 +1821,24 @@ export class SocrataService {
       Date.now() + (fetched > 0 ? PORTAL_COUNT_TTL_MS : PORTAL_COUNT_RETRY_MS);
     ctx.log.info('Portal dataset counts refreshed', {
       fetched,
-      failed: domains.length - fetched,
+      failed: KNOWN_PORTALS.length - fetched,
     });
   }
 
   /**
-   * Count dataset-type assets on one portal via the Discovery catalog, in the
-   * same portal scope a domain-scoped {@link findDatasets} search uses, so the
-   * two agree.
+   * Count dataset-type assets on one portal via its Discovery catalog (US or
+   * EU), in the same portal scope a domain-scoped {@link findDatasets} search
+   * uses, so the two agree.
    */
-  private async fetchPortalDatasetCount(domain: string, ctx: Context): Promise<number> {
+  private async fetchPortalDatasetCount(
+    domain: string,
+    catalog: DiscoveryCatalog,
+    ctx: Context,
+  ): Promise<number> {
+    const base = catalog === 'eu' ? EU_DISCOVERY_BASE : US_DISCOVERY_BASE;
     const params = new URLSearchParams({ ...discoveryScope(domain), only: 'dataset', limit: '0' });
     const raw = await this.fetchJson<{ resultSetSize?: number }>(
-      `${DISCOVERY_BASE}?${params.toString()}`,
+      `${base}?${params.toString()}`,
       ctx,
     );
     if (typeof raw.resultSetSize !== 'number' || !Number.isFinite(raw.resultSetSize)) {

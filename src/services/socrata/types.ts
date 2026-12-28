@@ -19,6 +19,14 @@ export type DatasetColumn = {
  */
 export type RowCountSource = 'top_level_cached_contents' | 'column_cached_contents';
 
+/** Hosted file download metadata from the views API (`blobId` present). */
+export type DatasetFile = {
+  url: string;
+  name?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+};
+
 /** Full dataset metadata from the views API. */
 export type DatasetMetadata = {
   /** The ID requested, whose `/resource` endpoint the columns describe. */
@@ -26,9 +34,17 @@ export type DatasetMetadata = {
   /** The views record's own `id`, present only when it differs from `datasetId` (an alias ID). */
   canonicalDatasetId?: string;
   domain: string;
+  /** Canonical portal page URL (`https://<domain>/d/<canonical_id>`). */
+  url?: string;
   name: string;
   /** Catalog asset type from the views API `assetType` (`dataset`, `filter`, `map`, …). */
   assetType?: string;
+  /** Hosted file download metadata when the views record exposes a `blobId`. */
+  file?: DatasetFile;
+  /** Deduplicated external HTTP(S) URLs on link assets (`href`, `federated_href`). */
+  externalUrls?: string[];
+  /** Saved SoQL defining a filtered view, copied verbatim from views `queryString`. */
+  viewQuery?: string;
   description?: string;
   category?: string;
   tags: string[];
@@ -46,12 +62,16 @@ export type DatasetMetadata = {
 export type DiscoveryResult = {
   datasetId: string;
   domain: string;
+  /** Portal page URL from Discovery `permalink` when valid HTTP(S). */
+  url?: string;
   name: string;
   /** Catalog asset type from Discovery `resource.type` (`dataset`, `filter`, `map`, …). */
   assetType?: string;
   /** IDs of the assets this one is built from, from Discovery `resource.parent_fxf`, in its order. */
   parentDatasetIds?: string[];
   description?: string;
+  /** True when raw Discovery `resource.description.length === 4000` (Discovery's truncation limit). */
+  descriptionMayBeTruncated?: boolean;
   category?: string;
   tags: string[];
   /** SoQL field names from Discovery `columns_field_name`, `:@computed_region_*` dropped. */

@@ -18,7 +18,11 @@ import { getDataset } from '@/mcp-server/tools/definitions/get-dataset.tool.js';
 import { listPortals } from '@/mcp-server/tools/definitions/list-portals.tool.js';
 import { queryDataset } from '@/mcp-server/tools/definitions/query-dataset.tool.js';
 import { setCanvas } from '@/services/canvas-accessor.js';
-import { initSocrataService, resetPortalCountCache } from '@/services/socrata/socrata-service.js';
+import {
+  initSocrataService,
+  KNOWN_PORTAL_COUNT,
+  resetPortalCountCache,
+} from '@/services/socrata/socrata-service.js';
 import {
   IJZP_FIELDS,
   IJZP_TYPES,
@@ -36,6 +40,8 @@ vi.mock('@/config/server-config.js', async (importOriginal) => ({
 }));
 
 const DISCOVERY_ORIGIN = 'https://api.us.socrata.com';
+const EU_DISCOVERY_ORIGIN = 'https://api.eu.socrata.com';
+const DISCOVERY_ORIGINS = new Set([DISCOVERY_ORIGIN, EU_DISCOVERY_ORIGIN]);
 const originOf = (input: unknown) => new URL(String(input)).origin;
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -88,7 +94,7 @@ describe('not_found names the ID, the domain queried, and the portal holding it 
   function route(holder?: string) {
     fetchSpy.mockImplementation((input) =>
       Promise.resolve(
-        originOf(input) === DISCOVERY_ORIGIN
+        DISCOVERY_ORIGINS.has(originOf(input))
           ? idsAnswer(holder)
           : json({ error: true, message: 'Not found' }, 404),
       ),
@@ -186,7 +192,7 @@ describe('unknown_domain for hosts that are not Socrata portals (#27)', () => {
     expect(text).toContain('socrata_list_portals');
     // Dropping domain drops categories and tags with it (#65).
     const dropDomain =
-      'omit domain to search every indexed portal, with query in place of any categories or tags, which need domain.';
+      'omit domain to search the US Discovery catalog, with query in place of any categories or tags, which need domain.';
     expect(error.data.recovery?.hint).toContain(dropDomain);
     expect(text).toContain(dropDomain);
   });
@@ -208,7 +214,7 @@ describe('rate_limited on every tool that declares it (#27)', () => {
 
     const { error, text } = errorOf(await call());
 
-    expect(error.data).toMatchObject({ reason: 'rate_limited', retryable: true, retryAfter: '0' });
+    expect(error.data).toMatchObject({ reason: 'rate_limited', retryable: true, retryAfter: 0 });
     expect(error.data.recovery?.hint).toContain('SOCRATA_APP_TOKEN');
     expect(text).toContain('reason rate_limited');
     expect(text).toContain('retryable');
@@ -292,7 +298,7 @@ describe('URL-shaped and malformed domains (#35)', () => {
     expect(text).toContain('reason not_tabular');
     expect(text).toContain('only: "datasets"');
     // One 403, never retried, and one Discovery lookup (#74), which this mock answers with the same 403.
-    const sodaRequests = fetchSpy.mock.calls.filter((c) => originOf(c[0]) !== DISCOVERY_ORIGIN);
+    const sodaRequests = fetchSpy.mock.calls.filter((c) => !DISCOVERY_ORIGINS.has(originOf(c[0])));
     expect(sodaRequests).toHaveLength(1);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
@@ -459,8 +465,9 @@ describe('the 50-second call deadline on every tool that reaches an upstream (#5
       portals: { domain: string; dataset_count: number | null }[];
       totalCount: number;
     };
-    expect(structured.totalCount).toBe(39);
-    expect(structured.portals).toHaveLength(39);
+    expect(KNOWN_PORTAL_COUNT).toBe(61);
+    expect(structured.totalCount).toBe(KNOWN_PORTAL_COUNT);
+    expect(structured.portals).toHaveLength(50);
     expect(structured.portals.every((p) => p.dataset_count === null)).toBe(true);
     const text = contentText(result);
     expect(text).toContain('| data.cityofchicago.org | City of Chicago | unavailable |');
@@ -580,9 +587,9 @@ describe('socrata_query_dataset soql_error recovery chosen per upstream code (#2
       errorCode: 'query.soql.type-mismatch',
       data: { function: 'op$=', type: 'number', dataset: 'foxtrot.15649' },
     },
-    notInGroupBy: {
-      message: `Query coordinator error: query.soql.column-not-in-group-bys; Column 'boro' is not in group by; ${echo('')}`,
-      errorCode: 'query.soql.column-not-in-group-bys',
+    unmappedCode: {
+      message: `Query coordinator error: query.soql.unsupported-operation; Unsupported operation; ${echo('')}`,
+      errorCode: 'query.soql.unsupported-operation',
       data: { column: 'boro', dataset: 'foxtrot.15649' },
     },
   } as const;
@@ -661,9 +668,9 @@ describe('socrata_query_dataset soql_error recovery chosen per upstream code (#2
   });
 
   it('an unmapped code falls back to the declared generic recovery', async () => {
-    const { error } = await querying(bodies.notInGroupBy, { select: 'boro, count(*)' });
+    const { error } = await querying(bodies.unmappedCode, { select: 'boro' });
 
-    expect(error.data.socrataCode).toBe('query.soql.column-not-in-group-bys');
+    expect(error.data.socrataCode).toBe('query.soql.unsupported-operation');
     expect(error.data.column).toBe('boro');
     const declared = queryDataset.errors?.find((e) => e.reason === 'soql_error')?.recovery;
     expect(declared).toBeDefined();
@@ -680,6 +687,155 @@ describe('socrata_query_dataset soql_error recovery chosen per upstream code (#2
     expect(hint).toMatch(/^An identifier is not a column/);
     expect(hint).toContain('field_name');
     expect(hint).toContain('single-quote');
+  });
+
+  it.each([
+    ['group without select', SOQL_400.groupWithoutSelect, { group: 'boro' }, 'camis'],
+    [
+      'select aggregate without group',
+      SOQL_400.selectAggWithoutGroup,
+      { select: 'boro, count(*) as n' },
+      'boro',
+    ],
+    [
+      'grouped query ordered by non-grouped column',
+      SOQL_400.groupedNonGroupedOrder,
+      { select: 'boro, count(*) as n', group: 'boro', order: 'dba' },
+      'dba',
+    ],
+    [
+      'having without select or group',
+      SOQL_400.havingWithoutGroup,
+      { having: 'count(*) > 1' },
+      'camis',
+    ],
+    [
+      'order aggregate without select or group',
+      SOQL_400.orderAggregateWithoutGroup,
+      { order: 'count(*)' },
+      'camis',
+    ],
+  ])(
+    'column-not-in-group-bys (%s) names the column, explains SELECT * expansion, and makes zero $limit=0 reads (#85)',
+    async (_label, body, clauses, expectedColumn) => {
+      const { error, text } = await querying(body, clauses, 1);
+
+      expect(error.data.socrataCode).toBe('query.soql.column-not-in-group-bys');
+      expect(error.data.column).toBe(expectedColumn);
+      expect(error.data).not.toHaveProperty('referenced_columns');
+      expect(error.data).not.toHaveProperty('similar_columns');
+      const hint = error.data.recovery?.hint ?? '';
+      expect(hint).toContain(`Column "${expectedColumn}" is not in group or aggregated.`);
+      expect(hint).toContain('select');
+      expect(hint).toContain('order');
+      expect(hint).toContain('SELECT *');
+      expect(hint).toContain('select="boro, count(*) as n"');
+      expect(hint).toContain('group="boro"');
+      // `literals` renders every Markdown-active syntax token as a code span in content[].
+      expect(text).toContain('`SELECT *`');
+      expect(text).toContain('`select="boro, count(*) as n"`');
+      expect(text).toContain('`group="boro"`');
+      expect(text).not.toContain('count(\\*)');
+      expect(text).not.toContain('SELECT \\*');
+    },
+  );
+
+  it('column-not-in-group-bys handles absent data.column cleanly with zero $limit=0 reads (#85)', async () => {
+    const body = {
+      message:
+        'Query coordinator error: query.soql.column-not-in-group-bys; Column is not in group by',
+      errorCode: 'query.soql.column-not-in-group-bys',
+      data: { dataset: 'foxtrot.15649' },
+    };
+    const { error, text } = await querying(body, { group: 'boro' }, 1);
+
+    expect(error.data.socrataCode).toBe('query.soql.column-not-in-group-bys');
+    expect(error.data.column).toBeUndefined();
+    const hint = error.data.recovery?.hint ?? '';
+    expect(hint).toMatch(/^A column in the query is not in group or aggregated\./);
+    expect(hint).toContain('SELECT *');
+    expect(text).toContain('`select="boro, count(*) as n"`');
+    expect(text).not.toContain('count(\\*)');
+  });
+
+  it('column-not-in-group-bys sanitizes Markdown-hostile and multiline data.column via inlineUpstream (#85)', async () => {
+    const body = {
+      message:
+        "Query coordinator error: query.soql.column-not-in-group-bys; Column 'bad*col' is not in group by",
+      errorCode: 'query.soql.column-not-in-group-bys',
+      data: { column: 'bad*col\n# injected [x](https://evil.test)', dataset: 'foxtrot.15649' },
+    };
+    const { error, text } = await querying(body, { group: 'boro' }, 1);
+
+    const hint = error.data.recovery?.hint ?? '';
+    expect(hint).not.toContain('\n');
+    expect(hint).toContain('Column "bad*col # injected [x](https://evil.test)"');
+    expect(text).toContain('`bad*col # injected [x](https://evil.test)`');
+    expect(text).not.toContain('\n# injected');
+    expect(text).not.toContain('count(\\*)');
+  });
+
+  it('aggregate-in-ungrouped-context names permitted contexts, directs to having with group, and makes zero $limit=0 reads (#85)', async () => {
+    const { error, text } = await querying(SOQL_400.whereAggregate, { where: 'count(*) > 1' }, 1);
+
+    expect(error.data.socrataCode).toBe('query.soql.aggregate-in-ungrouped-context');
+    expect(error.data.column).toBeUndefined();
+    expect(error.data).not.toHaveProperty('referenced_columns');
+    expect(error.data).not.toHaveProperty('similar_columns');
+    const hint = error.data.recovery?.hint ?? '';
+    expect(hint).toContain('select');
+    expect(hint).toContain('having');
+    expect(hint).toContain('grouped order');
+    expect(hint).toContain('where');
+    expect(hint).toContain('group');
+    expect(hint).toContain('select="boro, count(*) as n"');
+    expect(hint).toContain('having="count(*) > 1"');
+    expect(text).toContain('`select="boro, count(*) as n"`');
+    expect(text).toContain('`group="boro"`');
+    expect(text).toContain('`having="count(*) > 1"`');
+    expect(text).not.toContain('count(\\*)');
+  });
+
+  it.each([
+    ['embedded apostrophe in where', SOQL_400.whereEmbeddedApostrophe, { where: "dba='WENDY'S'" }],
+    ['repeated WHERE keyword', SOQL_400.whereRepeatedKeyword, { where: "WHERE boro='Manhattan'" }],
+    ['repeated SELECT keyword', SOQL_400.selectRepeatedKeyword, { select: 'SELECT boro' }],
+    [
+      'repeated GROUP BY keyword',
+      SOQL_400.groupRepeatedKeyword,
+      { select: 'boro, count(*) as n', group: 'GROUP BY boro' },
+    ],
+    [
+      'repeated HAVING keyword',
+      SOQL_400.havingRepeatedKeyword,
+      { select: 'boro, count(*) as n', group: 'boro', having: 'HAVING count(*) > 1' },
+    ],
+    ['repeated ORDER BY keyword', SOQL_400.orderRepeatedKeyword, { order: 'ORDER BY boro' }],
+  ])(
+    'query.compiler.malformed (%s) covers field names, single quotes, doubled apostrophes, and omitted clause keywords with zero $limit=0 reads (#85)',
+    async (_label, body, clauses) => {
+      const { error, text } = await querying(body, clauses, 1);
+
+      expect(error.data.socrataCode).toBe('query.compiler.malformed');
+      expect(error.data.column).toBeUndefined();
+      const hint = error.data.recovery?.hint ?? '';
+      expect(hint).toMatch(/^Reference columns by API field name/);
+      expect(hint).toContain('field_name');
+      expect(hint).toContain('socrata_get_dataset');
+      expect(hint).toContain('cuisine_description');
+      expect(hint).toContain("boro='Manhattan'");
+      expect(hint).toContain("dba='WENDY''S'");
+      for (const kw of ['SELECT', 'WHERE', 'GROUP BY', 'HAVING', 'ORDER BY']) {
+        expect(hint).toContain(kw);
+      }
+      expect(text).toContain("`boro='Manhattan'`");
+      expect(text).toContain("`dba='WENDY''S'`");
+    },
+  );
+
+  it('soql_error contract when notes grouping and aggregate-context errors (#85)', () => {
+    const entry = queryDataset.errors?.find((e) => e.reason === 'soql_error');
+    expect(entry?.when).toMatch(/grouping|aggregate/i);
   });
 });
 
@@ -901,7 +1057,7 @@ describe('socrata_get_dataset declares rate_limited', () => {
     );
 
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    expect(error.data).toMatchObject({ reason: 'rate_limited', retryable: true, retryAfter: '0' });
+    expect(error.data).toMatchObject({ reason: 'rate_limited', retryable: true, retryAfter: 0 });
     expect(error.data.recovery?.hint).toContain('SOCRATA_APP_TOKEN');
     expect(text).toContain('reason rate_limited');
     expect(text).toContain('SOCRATA_APP_TOKEN');
@@ -1011,7 +1167,7 @@ describe('hosts that do not serve the SODA API reach the caller typed, on the fi
       { status: 403, headers: { 'Content-Type': 'text/html' } },
     );
 
-  const sodaCalls = () => fetchSpy.mock.calls.filter((c) => originOf(c[0]) !== DISCOVERY_ORIGIN);
+  const sodaCalls = () => fetchSpy.mock.calls.filter((c) => !DISCOVERY_ORIGINS.has(originOf(c[0])));
 
   it.each([
     ['socrata_get_dataset', getDataset],
@@ -1068,7 +1224,7 @@ describe('hosts that do not serve the SODA API reach the caller typed, on the fi
 
   it('socrata_get_dataset maps a gateway 403 on an unknown ID to not_found with the recovery hint (data.cityofberkeley.info)', async () => {
     fetchSpy.mockImplementation((input) =>
-      Promise.resolve(originOf(input) === DISCOVERY_ORIGIN ? idsAnswer() : gateway403()),
+      Promise.resolve(DISCOVERY_ORIGINS.has(originOf(input)) ? idsAnswer() : gateway403()),
     );
 
     const { error, text } = errorOf(
@@ -1104,7 +1260,7 @@ describe('hosts that do not serve the SODA API reach the caller typed, on the fi
     });
 
     fetchSpy.mockImplementation((input) =>
-      Promise.resolve(originOf(input) === DISCOVERY_ORIGIN ? idsAnswer() : json({ columns: [] })),
+      Promise.resolve(DISCOVERY_ORIGINS.has(originOf(input)) ? idsAnswer() : json({ columns: [] })),
     );
     const sameHost = datasetResource.params!.parse({
       domain: 'data.cdc.gov',
@@ -1198,29 +1354,30 @@ describe('socrata_query_dataset on an asset SODA refuses names the tables it is 
     );
   }
 
-  const sodaRequests = () => fetchSpy.mock.calls.filter((c) => originOf(c[0]) !== DISCOVERY_ORIGIN);
+  const sodaRequests = () =>
+    fetchSpy.mock.calls.filter((c) => !DISCOVERY_ORIGINS.has(originOf(c[0])));
 
   it.each([
     [
       '9hpx-asd8',
       'data.ny.gov',
       ['e52k-ymww'],
-      '9hpx-asd8 is a story built on e52k-ymww; query that dataset_id on data.ny.gov.',
+      '9hpx-asd8 is a story built on e52k-ymww; query that dataset_id on data.ny.gov, or call socrata_get_dataset with domain "data.ny.gov" and dataset_id "9hpx-asd8" for its portal page URL.',
     ],
     [
       'k356-mc56',
       'data.wa.gov',
       ['qxh8-f4bd'],
-      'k356-mc56 is a story built on qxh8-f4bd; query that dataset_id on data.wa.gov.',
+      'k356-mc56 is a story built on qxh8-f4bd; query that dataset_id on data.wa.gov, or call socrata_get_dataset with domain "data.wa.gov" and dataset_id "k356-mc56" for its portal page URL.',
     ],
     [
       'jixs-h7uw',
       'datahub.transportation.gov',
       ['ge9b-nbt9', '69qe-yiui', 'tnkn-dmxi', 'pm7p-zhna', 'b55b-fde7'],
-      'jixs-h7uw is a story built on ge9b-nbt9, 69qe-yiui, tnkn-dmxi, pm7p-zhna, b55b-fde7; query one of those dataset_ids on datahub.transportation.gov.',
+      'jixs-h7uw is a story built on ge9b-nbt9, 69qe-yiui, tnkn-dmxi, pm7p-zhna, b55b-fde7; query one of those dataset_ids on datahub.transportation.gov, or call socrata_get_dataset with domain "datahub.transportation.gov" and dataset_id "jixs-h7uw" for its portal page URL.',
     ],
   ])(
-    '%s on %s names its parents on both surfaces, requesting the 403 once',
+    '%s on %s names its parents and socrata_get_dataset on both surfaces, requesting the 403 once',
     async (datasetId, domain, parents, hint) => {
       route(refusal, { type: 'story', parent_fxf: parents }, domain);
 
@@ -1248,18 +1405,70 @@ describe('socrata_query_dataset on an asset SODA refuses names the tables it is 
     },
   );
 
-  it('keeps the declared only: "datasets" recovery for a story the catalog lists no parent for (q5as-kyim)', async () => {
-    route(refusal, { type: 'story', parent_fxf: [] }, 'data.ct.gov');
+  it.each([
+    [
+      'q5as-kyim',
+      'data.ct.gov',
+      'story',
+      'q5as-kyim is a story. Call socrata_get_dataset with domain "data.ct.gov" and dataset_id "q5as-kyim" for its portal page URL, or find a queryable table with socrata_find_datasets using only: "datasets".',
+    ],
+    [
+      '7ruf-yihe',
+      'data.ny.gov',
+      'file',
+      '7ruf-yihe is a file. Call socrata_get_dataset with domain "data.ny.gov" and dataset_id "7ruf-yihe" for its portal page URL and file download link, or find a queryable table with socrata_find_datasets using only: "datasets".',
+    ],
+    [
+      'c5dk-m6ea',
+      'data.cityofnewyork.us',
+      'href',
+      'c5dk-m6ea is a href. Call socrata_get_dataset with domain "data.cityofnewyork.us" and dataset_id "c5dk-m6ea" for its portal page URL and external links, or find a queryable table with socrata_find_datasets using only: "datasets".',
+    ],
+    [
+      'w3qt-9btr',
+      'cos-data.seattle.gov',
+      'federated_href',
+      'w3qt-9btr is a federated_href. Call socrata_get_dataset with domain "cos-data.seattle.gov" and dataset_id "w3qt-9btr" for its portal page URL and external links, or find a queryable table with socrata_find_datasets using only: "datasets".',
+    ],
+  ])(
+    'points parentless %s (%s) on %s to socrata_get_dataset and only: "datasets" (#89)',
+    async (datasetId, domain, type, hint) => {
+      route(refusal, { type, parent_fxf: [] }, domain);
+
+      const { error, text } = errorOf(
+        await runToolContract(queryDataset, { domain, dataset_id: datasetId }),
+      );
+
+      expect(error.data).toMatchObject({
+        reason: 'not_tabular',
+        asset_type: type,
+        recovery: { hint },
+      });
+      expect(error.data).not.toHaveProperty('parent_dataset_ids');
+      expect(error.message).toContain(`asset type as ${type}`);
+      expect(text).toContain(`Recovery: ${hint}`);
+      expect(text).toContain('socrata_get_dataset');
+      expect(text).toContain('only: "datasets"');
+      expect(sodaRequests()).toHaveLength(1);
+    },
+  );
+
+  it('points a file with parent_dataset_ids to both its parent table and socrata_get_dataset (#89)', async () => {
+    route(refusal, { type: 'file', parent_fxf: ['aaaa-1111'] }, 'data.ny.gov');
 
     const { error, text } = errorOf(
-      await runToolContract(queryDataset, { domain: 'data.ct.gov', dataset_id: 'q5as-kyim' }),
+      await runToolContract(queryDataset, { domain: 'data.ny.gov', dataset_id: '7ruf-yihe' }),
     );
 
-    expect(error.data).toMatchObject({ reason: 'not_tabular', asset_type: 'story' });
-    expect(error.data).not.toHaveProperty('parent_dataset_ids');
-    expect(error.message).toContain('asset type as story');
-    expect(error.data.recovery?.hint).toContain('only: "datasets"');
-    expect(text).toContain('only: "datasets"');
+    const hint =
+      '7ruf-yihe is a file built on aaaa-1111; query that dataset_id on data.ny.gov, or call socrata_get_dataset with domain "data.ny.gov" and dataset_id "7ruf-yihe" for its portal page URL and file download link.';
+    expect(error.data).toMatchObject({
+      reason: 'not_tabular',
+      asset_type: 'file',
+      parent_dataset_ids: ['aaaa-1111'],
+      recovery: { hint },
+    });
+    expect(text).toContain(`Recovery: ${hint}`);
   });
 
   it('a map among those parents answers with the table it is built on (tnkn-dmxi)', async () => {
@@ -1488,5 +1697,102 @@ describe('socrata_query_dataset on a map or chart fails not_tabular before any r
       expect(result.structuredContent).toMatchObject({ rows: [], row_count: 0 });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('European Discovery catalog recovery and Discovery 404 gate (#90)', () => {
+  it('points at opendata.rdw.nl on both surfaces when an EU dataset ID is queried on a US portal', async () => {
+    fetchSpy.mockImplementation((input) => {
+      const origin = originOf(input);
+      if (origin === DISCOVERY_ORIGIN) return Promise.resolve(idsAnswer());
+      if (origin === EU_DISCOVERY_ORIGIN) return Promise.resolve(idsAnswer('opendata.rdw.nl'));
+      return Promise.resolve(json({ error: true, message: 'Not found' }, 404));
+    });
+
+    const { error, text } = errorOf(
+      await runToolContract(getDataset, { domain: 'data.seattle.gov', dataset_id: 'm9d7-ebf2' }),
+    );
+
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data).toMatchObject({
+      reason: 'not_found',
+      domain: 'data.seattle.gov',
+      dataset_id: 'm9d7-ebf2',
+      found_on_domain: 'opendata.rdw.nl',
+    });
+    expect(error.data.recovery?.hint).toContain('opendata.rdw.nl');
+    expect(text).toContain('opendata.rdw.nl');
+    expect(text).toContain('reason not_found');
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('hits both US and EU before returning unknown_domain on socrata_find_datasets', async () => {
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(json({ error: 'Domain not found: not-a-socrata-portal.invalid' }, 404)),
+    );
+
+    const { error, text } = errorOf(
+      await runToolContract(findDatasets, { domain: 'not-a-socrata-portal.invalid' }),
+    );
+
+    expect(error.data.reason).toBe('unknown_domain');
+    expect(text).toContain('reason unknown_domain');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(originOf(fetchSpy.mock.calls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+    expect(originOf(fetchSpy.mock.calls[1]?.[0])).toBe(EU_DISCOVERY_ORIGIN);
+  });
+
+  it('does not classify a generic Discovery 404 as unknown_domain and never retries EU', async () => {
+    fetchSpy.mockImplementation(() => Promise.resolve(json({ error: 'Not found' }, 404)));
+
+    const { error } = errorOf(
+      await runToolContract(findDatasets, { domain: 'opendata.rdw.nl', query: 'voertuigen' }),
+    );
+
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBeUndefined();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(originOf(fetchSpy.mock.calls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+  });
+
+  it('surfaces EU not_tabular parent_dataset_ids recovery on both surfaces after empty US 200', async () => {
+    fetchSpy.mockImplementation((input) => {
+      const origin = originOf(input);
+      if (origin === DISCOVERY_ORIGIN) return Promise.resolve(idsAnswer());
+      if (origin === EU_DISCOVERY_ORIGIN) {
+        return Promise.resolve(
+          json({
+            results: [
+              {
+                resource: { id: 'eu01-map1', type: 'map', parent_fxf: ['m9d7-ebf2'] },
+                metadata: { domain: 'opendata.rdw.nl' },
+              },
+            ],
+            resultSetSize: 1,
+          }),
+        );
+      }
+      return Promise.resolve(
+        json({ error: true, message: 'no row or column access to non-tabular tables' }, 403),
+      );
+    });
+
+    const { error, text } = errorOf(
+      await runToolContract(queryDataset, { domain: 'opendata.rdw.nl', dataset_id: 'eu01-map1' }),
+    );
+
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data).toMatchObject({
+      reason: 'not_tabular',
+      dataset_id: 'eu01-map1',
+      asset_type: 'map',
+      parent_dataset_ids: ['m9d7-ebf2'],
+      recovery: {
+        hint: 'eu01-map1 is a map built on m9d7-ebf2; query that dataset_id on opendata.rdw.nl.',
+      },
+    });
+    expect(text).toContain('m9d7-ebf2');
+    expect(text).toContain('asset type as map');
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 });

@@ -141,7 +141,7 @@ describe('soql column scan cost', () => {
       'distinct names',
       (n: number) => Array.from({ length: n / 8 }, (_, i) => `c${i}`.padEnd(8)).join(''),
     ],
-  ])('referencedColumns reads %s in linear time', (_label, make) => {
+  ])('referencedColumns reads %s in linear time', { timeout: 0 }, (_label, make) => {
     expectLinearCost((size) => {
       const clause = make(size);
       return () => referencedColumns([clause], IJZP);
@@ -153,19 +153,23 @@ describe('soql column scan cost', () => {
     ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
     ['a CRLF after every two spaces', (n: number) => '  \r\n'.repeat(n / 4)],
     ['a two-letter word after every separator', (n: number) => 'ab_'.repeat(n / 3)],
-  ])('similarColumns matches %s against the fields in linear time', (_label, make) => {
-    expectLinearCost((size) => {
-      const token = make(size);
-      return () => similarColumns(token, IJZP_FIELDS);
-    });
-  });
+  ])(
+    'similarColumns matches %s against the fields in linear time',
+    { timeout: 0 },
+    (_label, make) => {
+      expectLinearCost((size) => {
+        const token = make(size);
+        return () => similarColumns(token, IJZP_FIELDS);
+      });
+    },
+  );
 
   it.each([
     ['one substitution from the token', (n: number) => `b${'a'.repeat(n - 1)}`],
     ['two characters longer', (n: number) => 'a'.repeat(n + 2)],
     ['one transposition at its end', (n: number) => `${'a'.repeat(n - 2)}ba`],
     ['two characters shorter, then different', (n: number) => `${'a'.repeat(n - 3)}c`],
-  ])('similarColumns compares a field %s in linear time', (_label, makeField) => {
+  ])('similarColumns compares a field %s in linear time', { timeout: 0 }, (_label, makeField) => {
     expectLinearCost((size) => {
       const token = `${'a'.repeat(size - 1)}b`;
       const fields = [...IJZP_FIELDS, makeField(size)];

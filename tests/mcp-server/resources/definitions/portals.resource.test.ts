@@ -7,7 +7,8 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { portalsResource } from '@/mcp-server/resources/definitions/portals.resource.js';
 
-vi.mock('@/services/socrata/socrata-service.js', () => ({
+vi.mock('@/services/socrata/socrata-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/socrata/socrata-service.js')>()),
   getSocrataService: vi.fn(),
 }));
 
@@ -144,6 +145,41 @@ describe('portalsResource', () => {
         expect(r).toHaveProperty('uri');
         expect(r).toHaveProperty('name');
       }
+    });
+  });
+
+  // Reproducing tests for #91 dynamic portal count, direct-domain guidance, and 61-portal cursor round-trip.
+  describe('curated count and 61-portal pagination (#91)', () => {
+    it('describes the dynamic curated count (61) and direct domain search in socrata_find_datasets', () => {
+      expect(portalsResource.description).toContain('curated list of 61 well-known portals');
+      expect(portalsResource.description).toMatch(
+        /unlisted portals.*domain.*socrata_find_datasets/i,
+      );
+    });
+
+    it('pages 61 portals into 50 on page 1 with next_cursor and 11 on page 2 with no next_cursor', async () => {
+      const sixtyOne = Array.from({ length: 61 }, (_, i) => ({
+        domain: `data.portal${i}.gov`,
+        organization: `Portal ${i}`,
+        datasetCount: i + 1,
+      }));
+      mockListPortals.mockResolvedValue(sixtyOne);
+      const ctx = createMockContext();
+
+      const page1 = await portalsResource.handler(portalsResource.params!.parse({}), ctx);
+      expect(page1.total_count).toBe(61);
+      expect(page1.portals).toHaveLength(50);
+      expect(page1.next_cursor).toBeDefined();
+
+      const page2 = await portalsResource.handler(
+        portalsResource.params!.parse({ cursor: page1.next_cursor }),
+        ctx,
+      );
+      expect(page2.total_count).toBe(61);
+      expect(page2.portals).toHaveLength(11);
+      expect(page2.portals[0]?.domain).toBe('data.portal50.gov');
+      expect(page2.portals[10]?.domain).toBe('data.portal60.gov');
+      expect(page2.next_cursor).toBeUndefined();
     });
   });
 });

@@ -783,6 +783,52 @@ describe('dataframeQuery over a real DuckDB canvas (#55, #60)', () => {
       'plain',
     ]);
   });
+
+  it.each(['', '   '])(
+    'rejects required canvas_id %j with -32602 under default blank_as_absent (#86)',
+    async (blankCanvasId) => {
+      const result = await runToolContract(def, {
+        canvas_id: blankCanvasId,
+        sql: 'SELECT 1',
+      });
+
+      expect(result.isError).toBe(true);
+      expect((result.structuredContent as { error: unknown }).error).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_arguments' },
+      });
+      expect(contentText(result)).toContain('invalid_arguments');
+    },
+  );
+
+  it.each(['', '   '])(
+    'keeps blank sql %j failing as sql_rejected rather than invalid_arguments (#86)',
+    async (blankSql) => {
+      const result = await runToolContract(def, {
+        canvas_id: canvasId,
+        sql: blankSql,
+      });
+
+      expect(result.isError).toBe(true);
+      expect((result.structuredContent as { error: unknown }).error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'sql_rejected' },
+      });
+      expect(contentText(result)).toContain('reason sql_rejected');
+    },
+  );
+
+  it('retains the 10-char canvas_id pattern in tools/list JSON Schema (#86)', () => {
+    const properties = z.toJSONSchema(def.input, { io: 'input' }).properties as Record<
+      string,
+      { type?: string; pattern?: string }
+    >;
+
+    expect(properties.canvas_id).toMatchObject({
+      type: 'string',
+      pattern: '^[A-Za-z0-9_-]{10}$',
+    });
+  });
 });
 
 describe('dataframeQuery SQL echo (#60)', () => {

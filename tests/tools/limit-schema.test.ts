@@ -16,8 +16,11 @@ const SERVER_ENV_VARS = [
   'SOCRATA_CLAMP_LIMITS',
 ] as const;
 
+const QUERY_PAGING =
+  'Use with offset and one unique order for pagination (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages).';
+
 const QUERY_SPILL =
-  'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows are staged on it whatever the limit — pass a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
+  'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
 
 type AnyTool = { input: z.ZodObject; name: string };
 
@@ -58,14 +61,14 @@ const LIMITS = [
       minimum: 1,
       maximum: 50_000,
       default: 100,
-      description: `Max rows to return (1–50,000). One call returns at most 5,000 rows: a larger limit is served as 5,000, with a notice naming the offset that continues when more rows match. Default 100. Use with offset for pagination. ${QUERY_SPILL}`,
+      description: `Max rows to return (1–50,000). One call returns at most 5,000 rows: a larger limit is served as 5,000, with a notice naming the offset that continues when more rows match. Default 100. ${QUERY_PAGING} ${QUERY_SPILL}`,
     },
     strict: {
       type: 'integer',
       minimum: 1,
       maximum: 5000,
       default: 100,
-      description: `Max rows to return (1–5000). Default 100. Use with offset for pagination. ${QUERY_SPILL}`,
+      description: `Max rows to return (1–5000). Default 100. ${QUERY_PAGING} ${QUERY_SPILL}`,
     },
   },
   {

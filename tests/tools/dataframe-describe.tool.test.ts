@@ -3,12 +3,14 @@
  * @module tests/tools/dataframe-describe.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import type { DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dataframeDescribe } from '@/mcp-server/tools/definitions/dataframe-describe.tool.js';
 import { setCanvas } from '@/services/canvas-accessor.js';
+import { contentText } from './content-text.js';
 
 afterEach(() => {
   setCanvas(undefined);
@@ -134,5 +136,88 @@ describe('dataframeDescribe', () => {
     // so a blank or wrong-length token never reaches the handler.
     expect(() => dataframeDescribe.input.parse({ canvas_id: '   ' })).toThrow();
     expect(() => dataframeDescribe.input.parse({ canvas_id: 'xxxx-invalid' })).toThrow();
+  });
+});
+
+describe('blank optional canvas_id under mcp-ts-core blank_as_absent (#86)', () => {
+  it('returns the disabled notice on both surfaces for blank canvas_id when canvas is off', async () => {
+    const result = await runToolContract(dataframeDescribe, { canvas_id: '' });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      tables: [],
+      notice: expect.stringContaining('DataCanvas is not enabled'),
+    });
+    expect(contentText(result)).toContain('DataCanvas is not enabled');
+  });
+
+  it('returns canvas_id_required without calling acquire for blank canvas_id when canvas is enabled', async () => {
+    const mockCanvas = { acquire: vi.fn() };
+    setCanvas(mockCanvas as unknown as DataCanvas);
+
+    const result = await runToolContract(dataframeDescribe, { canvas_id: '' });
+
+    expect(result.isError).toBe(true);
+    expect((result.structuredContent as { error: unknown }).error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'canvas_id_required',
+        recovery: { hint: expect.stringContaining('socrata_query_dataset') },
+      },
+    });
+    const text = contentText(result);
+    expect(text).toContain('canvas_id_required');
+    expect(text).toContain('socrata_query_dataset');
+    expect(mockCanvas.acquire).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['canvas disabled', false],
+    ['canvas enabled', true],
+  ])('rejects blank canvas_id with -32602 when blankAsUnset is false (%s)', async (_l, enabled) => {
+    const mockCanvas = { acquire: vi.fn() };
+    if (enabled) setCanvas(mockCanvas as unknown as DataCanvas);
+
+    const result = await runToolContract(
+      dataframeDescribe,
+      { canvas_id: '' },
+      { input: { blankAsUnset: false } },
+    );
+
+    expect(result.isError).toBe(true);
+    expect((result.structuredContent as { error: unknown }).error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_arguments' },
+    });
+    expect(contentText(result)).toContain('invalid_arguments');
+    expect(mockCanvas.acquire).not.toHaveBeenCalled();
+  });
+
+  it.each(['   ', 'bad', 'xxxx-invalid'])(
+    'rejects %j with -32602 through runToolContract without calling acquire',
+    async (canvas_id) => {
+      const mockCanvas = { acquire: vi.fn() };
+      setCanvas(mockCanvas as unknown as DataCanvas);
+
+      const result = await runToolContract(dataframeDescribe, { canvas_id });
+
+      expect(result.isError).toBe(true);
+      expect((result.structuredContent as { error: unknown }).error).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_arguments' },
+      });
+      expect(contentText(result)).toContain('invalid_arguments');
+      expect(mockCanvas.acquire).not.toHaveBeenCalled();
+    },
+  );
+
+  it('retains the 10-char canvas_id pattern in tools/list JSON Schema', () => {
+    const properties = z.toJSONSchema(dataframeDescribe.input, { io: 'input' })
+      .properties as Record<string, { type?: string; pattern?: string }>;
+
+    expect(properties.canvas_id).toMatchObject({
+      type: 'string',
+      pattern: '^[A-Za-z0-9_-]{10}$',
+    });
   });
 });

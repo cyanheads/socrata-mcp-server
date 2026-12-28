@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getSocrataService } from '@/services/socrata/socrata-service.js';
+import { getSocrataService, KNOWN_PORTAL_COUNT } from '@/services/socrata/socrata-service.js';
 
 const PortalEntrySchema = z
   .object({
@@ -27,8 +27,7 @@ const PortalEntrySchema = z
 
 export const listPortals = tool('socrata_list_portals', {
   title: 'List Socrata Portals',
-  description:
-    'List known Socrata-powered government open-data portals with their domain, organization name, and approximate dataset count. The catalog is a curated list of 39 well-known portals; dataset counts are fetched from the Discovery API and cached for ~24 hours. Filtering is client-side substring match on the query parameter. Use this first when you do not know which portal to target, then pass the domain to socrata_find_datasets.',
+  description: `List known Socrata-powered government open-data portals with their domain, organization name, and approximate dataset count. The catalog is a curated list of ${KNOWN_PORTAL_COUNT} well-known portals; dataset counts are fetched from the Discovery API and cached for ~24 hours. Filtering is client-side substring match on the query parameter. Unlisted portals can still be searched directly by passing their domain to socrata_find_datasets. Use this first when you do not know which portal to target, then pass the domain to socrata_find_datasets.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: z
@@ -95,7 +94,7 @@ export const listPortals = tool('socrata_list_portals', {
       } else {
         ctx.enrich.notice(
           queryFilter
-            ? `No portals matched "${escapeMarkdownInline(input.query ?? '')}". Try a broader term or omit the query to list all portals.`
+            ? `No portals matched "${escapeMarkdownInline(input.query ?? '')}". Try a broader term, omit the query to list all curated portals, or search an unlisted portal directly by passing its domain to socrata_find_datasets.`
             : 'No portals available.',
         );
       }

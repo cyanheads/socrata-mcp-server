@@ -12,7 +12,8 @@ import { getDataset } from '@/mcp-server/tools/definitions/get-dataset.tool.js';
 import { listPortals } from '@/mcp-server/tools/definitions/list-portals.tool.js';
 import { queryDataset } from '@/mcp-server/tools/definitions/query-dataset.tool.js';
 
-vi.mock('@/services/socrata/socrata-service.js', () => ({
+vi.mock('@/services/socrata/socrata-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/socrata/socrata-service.js')>()),
   getSocrataService: vi.fn(),
 }));
 
@@ -145,7 +146,7 @@ describe('input validation — schema boundaries', () => {
       expect.anything(),
     );
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      'The requested limit 5001 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 5000.',
+      'The requested limit 5001 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 5000. Keep one unique order across offset pages (tie-break with :id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; restart at offset 0 if adding or changing order, and note live updates can still shift pages).',
     );
   });
 

@@ -1,9 +1,9 @@
 /**
- * @fileoverview Live SODA captures (2026-11-08) behind the `soql_error` column
- * hints: the HTTP 400 bodies of five failing queries on `ijzp-q8t2`
- * (data.cityofchicago.org) and `ipu4-2q9a` (data.cityofnewyork.us), and the
- * `X-SODA2-Fields` / `X-SODA2-Types` headers a bare `$limit=0` row request on
- * each dataset answers with (body `[]`).
+ * @fileoverview Live SODA captures behind the `soql_error` hints: HTTP 400
+ * bodies from `ijzp-q8t2` (data.cityofchicago.org), `ipu4-2q9a` and `43nn-pn8j`
+ * (data.cityofnewyork.us), plus the `X-SODA2-Fields` / `X-SODA2-Types` headers
+ * a bare `$limit=0` row request on `ijzp-q8t2` and `ipu4-2q9a` answers with
+ * (body `[]`).
  * @module tests/services/soql-captures
  */
 
@@ -146,6 +146,20 @@ const IJZP_SELECT = `SELECT ${IJZP_FIELDS.filter((f) => !f.startsWith(':'))
 /** The coordinator's expanded SELECT of `ipu4-2q9a`. */
 const IPU4_SELECT = `SELECT ${IPU4_FIELDS.map((f) => `\`${f}\``).join(', ')}`;
 
+/** The coordinator's expanded SELECT of `43nn-pn8j` (NYC restaurant inspections). */
+const NYC_43NN_SELECT =
+  'SELECT `camis`, `dba`, `boro`, `building`, `street`, `zipcode`, `phone`, `cuisine_description`, `inspection_date`, `action`, `violation_code`, `violation_description`, `critical_flag`, `score`, `grade`, `grade_date`, `record_date`, `inspection_type`, `latitude`, `longitude`, `community_board`, `council_district`, `census_tract`, `bin`, `bbl`, `nta`, `location`';
+
+/** A compiler 400 body as live on `43nn-pn8j` (2026-12-28). */
+function compilerError(query: string, message: string) {
+  return {
+    code: 'query.compiler.malformed',
+    error: true,
+    message,
+    data: { query, position: {} },
+  };
+}
+
 /**
  * A query-coordinator 400 body as live: the message carries the code and the
  * detail, then a `position: Map(…)` echo of the expanded query with a caret
@@ -167,7 +181,7 @@ function coordinatorError(
   };
 }
 
-/** The five captured 400 bodies, keyed by the query that drew each. */
+/** Captured 400 bodies, keyed by the query that drew each. */
 export const SOQL_400 = {
   /** `ijzp-q8t2` where `district = 11` — `district` is text. */
   districtEquals11: coordinatorError(
@@ -208,6 +222,84 @@ export const SOQL_400 = {
     { column: 'primary_description', dataset: 'foxtrot.7113' },
     'SELECT `id`, `primary_description` LIMIT 2',
     14,
+  ),
+  /** `43nn-pn8j` group `boro` without select — omitted select expands to all 27 columns (#85). */
+  groupWithoutSelect: coordinatorError(
+    'query.soql.column-not-in-group-bys',
+    "Column 'camis' is not in group by",
+    { column: 'camis', dataset: 'foxtrot.15649' },
+    `${NYC_43NN_SELECT} GROUP BY \`boro\` LIMIT 2`,
+    8,
+  ),
+  /** `43nn-pn8j` select `boro, count(*) as n` without group (#85). */
+  selectAggWithoutGroup: coordinatorError(
+    'query.soql.column-not-in-group-bys',
+    "Column 'boro' is not in group by",
+    { column: 'boro', dataset: 'foxtrot.15649' },
+    'SELECT `boro`, count(*) AS `n` LIMIT 2',
+    8,
+  ),
+  /** `43nn-pn8j` grouped by `boro`, ordered by non-grouped `dba` (#85). */
+  groupedNonGroupedOrder: coordinatorError(
+    'query.soql.column-not-in-group-bys',
+    "Column 'dba' is not in group by",
+    { column: 'dba', dataset: 'foxtrot.15649' },
+    'SELECT `boro`, count(*) AS `n` GROUP BY `boro` ORDER BY `dba` ASC NULL LAST LIMIT 2',
+    57,
+  ),
+  /** `43nn-pn8j` having `count(*) > 1` without select or group (#85). */
+  havingWithoutGroup: coordinatorError(
+    'query.soql.column-not-in-group-bys',
+    "Column 'camis' is not in group by",
+    { column: 'camis', dataset: 'foxtrot.15649' },
+    `${NYC_43NN_SELECT} HAVING count(*) > 1 LIMIT 2`,
+    8,
+  ),
+  /** `43nn-pn8j` order `count(*)` without select or group (#85). */
+  orderAggregateWithoutGroup: coordinatorError(
+    'query.soql.column-not-in-group-bys',
+    "Column 'camis' is not in group by",
+    { column: 'camis', dataset: 'foxtrot.15649' },
+    `${NYC_43NN_SELECT} ORDER BY count(*) ASC NULL LAST LIMIT 2`,
+    8,
+  ),
+  /** `43nn-pn8j` where `count(*) > 1` — aggregate in WHERE (#85). */
+  whereAggregate: coordinatorError(
+    'query.soql.aggregate-in-ungrouped-context',
+    "Aggregate function 'count/*' used in ungrouped context: WHERE",
+    { function: 'count/*', clause: 'WHERE', dataset: 'foxtrot.15649' },
+    `${NYC_43NN_SELECT} WHERE count(*) > 1 LIMIT 2`,
+    370,
+  ),
+  /** `43nn-pn8j` where `dba='WENDY'S'` — unescaped apostrophe inside single quotes (#85). */
+  whereEmbeddedApostrophe: compilerError(
+    "select * where dba='WENDY'S' limit 2",
+    "Could not parse SoQL query \"select * where dba='WENDY'S' limit 2\" at line 1 character 27: Expected one of end of input, `|>', `UNION', `INTERSECT', `MINUS', `UNION ALL', `INTERSECT ALL', `MINUS ALL', `LIMIT', `OFFSET', `ORDER BY', `SEARCH', `HAVING', or `GROUP BY', but got `S'",
+  ),
+  /** `43nn-pn8j` where `WHERE boro='Manhattan'` — repeated WHERE keyword (#85). */
+  whereRepeatedKeyword: compilerError(
+    "select * where WHERE boro='Manhattan' limit 2",
+    "Could not parse SoQL query \"select * where WHERE boro='Manhattan' limit 2\" at line 1 character 16: Expected an expression, but got `WHERE'",
+  ),
+  /** `43nn-pn8j` select `SELECT boro` — repeated SELECT keyword (#85). */
+  selectRepeatedKeyword: compilerError(
+    'select SELECT boro limit 2',
+    "Could not parse SoQL query \"select SELECT boro limit 2\" at line 1 character 8: Expected one of end of input, `|>', `UNION', `INTERSECT', `MINUS', `UNION ALL', `INTERSECT ALL', `MINUS ALL', `LIMIT', `OFFSET', `ORDER BY', `SEARCH', `HAVING', `GROUP BY', `WHERE', `LEFT', `RIGHT', `FULL', `JOIN', `FROM', or an expression, but got `SELECT'",
+  ),
+  /** `43nn-pn8j` group `GROUP BY boro` — repeated GROUP BY keyword (#85). */
+  groupRepeatedKeyword: compilerError(
+    'select boro, count(*) as n group by GROUP BY boro limit 2',
+    'Could not parse SoQL query "select boro, count(*) as n group by GROUP BY boro limit 2" at line 1 character 37: Expected an expression, but got `GROUP\'',
+  ),
+  /** `43nn-pn8j` having `HAVING count(*) > 1` — repeated HAVING keyword (#85). */
+  havingRepeatedKeyword: compilerError(
+    'select boro, count(*) as n group by boro having HAVING count(*) > 1 limit 2',
+    'Could not parse SoQL query "select boro, count(*) as n group by boro having HAVING count(*) > 1 limit 2" at line 1 character 49: Expected an expression, but got `HAVING\'',
+  ),
+  /** `43nn-pn8j` order `ORDER BY boro` — repeated ORDER BY keyword (#85). */
+  orderRepeatedKeyword: compilerError(
+    'select * order by ORDER BY boro limit 2',
+    'Could not parse SoQL query "select * order by ORDER BY boro limit 2" at line 1 character 19: Expected an expression, but got `ORDER\'',
   ),
 };
 

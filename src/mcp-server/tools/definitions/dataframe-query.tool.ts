@@ -12,6 +12,7 @@ import {
   SQL_GATE_REASONS,
 } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { isRecord } from '@cyanheads/mcp-ts-core/utils';
 import { cappedLimit } from '@/mcp-server/tools/capped-limit.js';
 import { codeEcho } from '@/mcp-server/tools/code-echo.js';
 import { escapeTableCell, fencedJson, tableCell } from '@/mcp-server/tools/upstream-text.js';
@@ -82,7 +83,7 @@ const SQL_GATE_REJECTION_REASONS: ReadonlySet<string> = new Set([
 export const dataframeQuery = tool('socrata_dataframe_query', {
   title: 'Query DataCanvas Table',
   description:
-    'Run SELECT-only SQL against a DataCanvas table populated by socrata_query_dataset. Columns SODA types as number (including aggregate aliases like count(*) as n) are staged as DOUBLE, so numeric comparisons work without a cast (year > 2020, amount < 500). Text and timestamp columns stay VARCHAR — compare times with CAST(date AS TIMESTAMP). Works when the server has a DataCanvas. Use socrata_dataframe_describe to see registered tables and their schemas.',
+    'Run SELECT-only SQL against a DataCanvas table populated by socrata_query_dataset. Columns SODA types as number (including aggregate aliases like count(*) as n) are staged as DOUBLE when type metadata is available and all values parse as finite numbers, so numeric comparisons work without a cast (year > 2020, amount < 500). Text, timestamp, and unresolved or non-numeric columns stay VARCHAR — cast numbers with TRY_CAST(col AS DOUBLE) and compare times with CAST(date AS TIMESTAMP). Works when the server has a DataCanvas. Use socrata_dataframe_describe to see registered tables and their schemas.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     canvas_id: CanvasIdSchema.describe(
@@ -222,9 +223,18 @@ export const dataframeQuery = tool('socrata_dataframe_query', {
         if (typeof reason === 'string' && SQL_GATE_REJECTION_REASONS.has(reason)) {
           // ctx.fail writes data.reason='sql_rejected' last, so a bare {...data}
           // spread would clobber the gate's own reason under the same key — lift
-          // it out first and preserve it as gateReason diagnostic context.
-          const { reason: gateReason, ...rest } = data;
-          throw ctx.fail('sql_rejected', err.message, { ...rest, gateReason });
+          // it out first and preserve it as gateReason diagnostic context. Copy
+          // the gate's hint into a plain recovery object so the framework's
+          // defaultRecovery marker does not replace a specific gate hint with
+          // this tool's umbrella sql_rejected recovery.
+          const { reason: gateReason, recovery, ...rest } = data;
+          const gateHint =
+            isRecord(recovery) && typeof recovery.hint === 'string' ? recovery.hint : undefined;
+          throw ctx.fail('sql_rejected', err.message, {
+            ...rest,
+            gateReason,
+            ...(gateHint ? { recovery: { hint: gateHint } } : {}),
+          });
         }
         if (err.code === JsonRpcErrorCode.NotFound && reason === 'missing_table') {
           throw ctx.fail('table_not_found', err.message);

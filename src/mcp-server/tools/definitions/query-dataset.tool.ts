@@ -14,7 +14,7 @@ import {
   SQL_GATE_REASONS,
 } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { DatasetIdSchema } from '@/mcp-server/dataset-id-schema.js';
 import { cappedLimit } from '@/mcp-server/tools/capped-limit.js';
@@ -26,7 +26,7 @@ import {
   tableCell,
 } from '@/mcp-server/tools/upstream-text.js';
 import { getCanvas } from '@/services/canvas-accessor.js';
-import { getSocrataService } from '@/services/socrata/socrata-service.js';
+import { COMPUTED_REGION_PREFIX, getSocrataService } from '@/services/socrata/socrata-service.js';
 import type { ReferencedColumn } from '@/services/socrata/soql-columns.js';
 import type { QueryResult } from '@/services/socrata/types.js';
 
@@ -43,18 +43,30 @@ const CANVAS_SPILL_MAX_ROWS = 50_000;
 /** Rows one call returns inline, bounding the response size. */
 const QUERY_LIMIT_CAP = 5_000;
 
+/** How both `limit` modes state unique-order paging rules and the live-data caveat. */
+const LIMIT_PAGING =
+  'Use with offset and one unique order for pagination (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages).';
+
 /** When a spill fires, as both `limit` describes state it. */
 const LIMIT_SPILL =
-  'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows are staged on it whatever the limit — pass a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
+  'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
 
 /**
- * Whether the canvas registers `name` as a table: its identifier check, which
- * also refuses bare SQL keywords (select, order, …) from a list it does not
- * export.
+ * Paging stability guidance appended whenever a notice recommends `offset`
+ * paging. SODA breaks sort ties arbitrarily per request and cannot have `:id`
+ * appended unconditionally (400 on grouped/aggregate queries, 500 on DISTINCT).
  */
-function canvasAcceptsTableName(name: string): boolean {
+const UNIQUE_ORDER_PAGING =
+  'Keep one unique order across offset pages (tie-break with :id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; restart at offset 0 if adding or changing order, and note live updates can still shift pages).';
+
+/**
+ * Whether the canvas registers `name` as a table or column identifier: its
+ * identifier check, which also refuses bare SQL keywords (select, order, …)
+ * from a list it does not export.
+ */
+function canvasAcceptsIdentifier(name: string, kind: 'table' | 'column'): boolean {
   try {
-    assertValidIdentifier(name, 'table');
+    assertValidIdentifier(name, kind);
     return true;
   } catch {
     return false;
@@ -88,29 +100,286 @@ function notStagedNotice(err: unknown): string {
   return `The matching rows were not staged on the canvas (${typeof reason === 'string' ? reason : JsonRpcErrorCode[err.code]}).`;
 }
 
+/** Max length of a DuckDB / DataCanvas identifier. */
+const MAX_IDENTIFIER_LEN = 63;
+
+/** Linear-time character-class replacement for characters outside `[A-Za-z0-9_]`. */
+const NON_IDENTIFIER_CHARS = /[^A-Za-z0-9_]+/g;
+
+/** One column renamed during canvas staging so it registers and queries cleanly. */
+interface CanvasRenamedColumn {
+  canvas_name: string;
+  field_name: string;
+}
+
 /**
- * Explicit schema for a spilled table. Columns are inferred over every staged
- * row — SODA omits null-valued keys, so a 100-row sniff drops a column that is
- * null that long — plus any header field no row carried (`:`-prefixed system
- * fields excluded). SODA 2.1 sends numbers as strings, so `number` fields
- * (aggregate aliases included) register as DOUBLE; every other column keeps its
- * inferred type. `floating_timestamp` stays VARCHAR: the canvas appender reads
- * offset-less ISO strings as host-local time, while `CAST(col AS TIMESTAMP)`
- * keeps the wall-clock value. Without field types the inferred schema stands.
+ * DuckDB 2.0 `reserved` SQL keywords omitted from `@cyanheads/mcp-ts-core`'s
+ * courtesy `RESERVED_IDENTIFIERS` guard, plus `current_schema` (the bareword
+ * refused unqualified by `DENIED_BARE_KEYWORDS`). Renaming these alongside
+ * `assertValidIdentifier` ensures every staged column queries unquoted under
+ * `denySystemCatalogs: true`.
  */
-function spillSchema(
-  rows: Record<string, unknown>[],
-  fieldTypes: ReadonlyMap<string, string> | undefined,
-): ColumnSchema[] {
-  const inferred = inferSchemaFromRows(rows);
-  if (!fieldTypes) return inferred;
-  const staged = new Set(inferred.map((c) => c.name));
-  const headerOnly = [...fieldTypes.keys()]
-    .filter((name) => !name.startsWith(':') && !staged.has(name))
-    .map((name): ColumnSchema => ({ name, type: 'VARCHAR', nullable: true }));
-  return [...inferred, ...headerOnly].map((c) =>
-    fieldTypes.get(c.name) === 'number' ? { ...c, type: 'DOUBLE' } : c,
+const DUCKDB_RESERVED_COLUMNS = new Set([
+  'analyse',
+  'analyze',
+  'any',
+  'array',
+  'asc',
+  'asymmetric',
+  'both',
+  'cast',
+  'check',
+  'collate',
+  'column',
+  'constraint',
+  'create',
+  'current_schema',
+  'default',
+  'deferrable',
+  'desc',
+  'describe',
+  'do',
+  'fetch',
+  'for',
+  'foreign',
+  'in',
+  'initially',
+  'into',
+  'lambda',
+  'lateral',
+  'leading',
+  'only',
+  'pivot',
+  'pivot_longer',
+  'pivot_wider',
+  'placing',
+  'primary',
+  'qualify',
+  'references',
+  'returning',
+  'show',
+  'some',
+  'summarize',
+  'symmetric',
+  'table',
+  'to',
+  'trailing',
+  'unique',
+  'unpivot',
+  'variadic',
+  'window',
+]);
+
+/**
+ * Whether `name` can be staged and queried unquoted under `denySystemCatalogs: true`:
+ * valid canvas column identifier, not a DuckDB reserved keyword or denied bareword,
+ * and not blocked by the system-catalog text scan.
+ */
+function isUsableCanvasColumn(name: string): boolean {
+  return (
+    canvasAcceptsIdentifier(name, 'column') &&
+    !DUCKDB_RESERVED_COLUMNS.has(name.toLowerCase()) &&
+    !isCatalogName(name)
   );
+}
+
+/**
+ * Pass 2 of deterministic column naming: sanitize `original` to ASCII identifier
+ * chars (fallback `'col'`, leading digit prefixed with `_`, capped at 63 chars),
+ * then pick the first case-insensitively free usable name — stem itself when
+ * usable and free (`:id` → `_id`), trailing `_` when the stem itself is blocked
+ * (`group` → `group_`, `pg_tables` → `pg_tables_`), else `_2`, `_3`, … fitted
+ * within 63 chars.
+ */
+function pickCanvasColumnName(original: string, usedLower: Set<string>): string {
+  let stem = /[A-Za-z0-9_]/.test(original) ? original.replace(NON_IDENTIFIER_CHARS, '_') : 'col';
+  if (/^[0-9]/.test(stem)) stem = `_${stem}`;
+  stem = stem.slice(0, MAX_IDENTIFIER_LEN);
+
+  const claim = (candidate: string): string | undefined => {
+    const lower = candidate.toLowerCase();
+    if (!usedLower.has(lower) && isUsableCanvasColumn(candidate)) {
+      usedLower.add(lower);
+      return candidate;
+    }
+    return;
+  };
+
+  const direct = claim(stem);
+  if (direct) return direct;
+
+  if (!isUsableCanvasColumn(stem)) {
+    const suffixed = claim(`${stem.slice(0, MAX_IDENTIFIER_LEN - 1)}_`);
+    if (suffixed) return suffixed;
+  }
+
+  for (let n = 2; ; n++) {
+    const suffix = `_${n}`;
+    const candidate = claim(`${stem.slice(0, MAX_IDENTIFIER_LEN - suffix.length)}${suffix}`);
+    if (candidate) return candidate;
+  }
+}
+
+/** True when `value` parses as a finite IEEE-754 double (matching DuckDB `DOUBLE` without NaN/Inf). */
+function isFiniteDoubleValue(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 && Number.isFinite(Number(trimmed));
+  }
+  return false;
+}
+
+/** True when every non-null/non-undefined cell in `column` parses as a finite double. */
+function allFiniteDoubles(rows: Record<string, unknown>[], column: string): boolean {
+  for (const row of rows) {
+    if (!Object.hasOwn(row, column)) continue;
+    const value = row[column];
+    if (value == null) continue;
+    if (!isFiniteDoubleValue(value)) return false;
+  }
+  return true;
+}
+
+interface StagingPlan {
+  keptTextNumbers: string[];
+  renamedColumns: CanvasRenamedColumn[];
+  rows: Record<string, unknown>[];
+  schema: ColumnSchema[];
+}
+
+/**
+ * Prepare staged rows, column renames, and explicit schema for a spill, or
+ * `undefined` when no stageable columns remain. Excludes only
+ * `:@computed_region_*` (explicitly selected `:id`, `:updated_at`, etc. stay
+ * and map to safe canvas names), keeps usable original names in Pass 1 before
+ * assigning sanitized/deduplicated names in Pass 2, and resolves SODA `number`
+ * → `DOUBLE` by original `field_name` only when every non-null value parses as
+ * a finite double (keeping all-null `number` columns as `DOUBLE`).
+ * `floating_timestamp` stays VARCHAR so `CAST(col AS TIMESTAMP)` preserves
+ * wall-clock time.
+ */
+function buildStagingPlan(
+  staged: Record<string, unknown>[],
+  fieldTypes: ReadonlyMap<string, string> | undefined,
+): StagingPlan | undefined {
+  if (staged.length === 0) return;
+
+  const originals = new Set<string>();
+  for (const row of staged) {
+    for (const key of Object.keys(row)) {
+      if (!key.startsWith(COMPUTED_REGION_PREFIX)) originals.add(key);
+    }
+  }
+  if (fieldTypes) {
+    for (const key of fieldTypes.keys()) {
+      if (!key.startsWith(':')) originals.add(key);
+    }
+  }
+  if (originals.size === 0) return;
+
+  // Pass 1: preserve usable original names (case-insensitively unique) first.
+  const originalToCanvas = new Map<string, string>();
+  const usedLower = new Set<string>();
+  for (const orig of originals) {
+    const lower = orig.toLowerCase();
+    if (!usedLower.has(lower) && isUsableCanvasColumn(orig)) {
+      usedLower.add(lower);
+      originalToCanvas.set(orig, orig);
+    }
+  }
+  // Pass 2: sanitize and disambiguate remaining names in original column order.
+  const renamedColumns: CanvasRenamedColumn[] = [];
+  const canvasToOriginal = new Map<string, string>();
+  for (const orig of originals) {
+    let canvasName = originalToCanvas.get(orig);
+    if (canvasName === undefined) {
+      canvasName = pickCanvasColumnName(orig, usedLower);
+      originalToCanvas.set(orig, canvasName);
+      renamedColumns.push({ field_name: orig, canvas_name: canvasName });
+    }
+    canvasToOriginal.set(canvasName, orig);
+  }
+
+  // Strip `:@computed_region_*` and remap renamed keys; untouched rows keep identity.
+  const rows = staged.map((row) => {
+    const keys = Object.keys(row);
+    const needsTransform = keys.some(
+      (k) => k.startsWith(COMPUTED_REGION_PREFIX) || originalToCanvas.get(k) !== k,
+    );
+    if (!needsTransform) return row;
+    const entries: [string, unknown][] = [];
+    for (const k of keys) {
+      if (k.startsWith(COMPUTED_REGION_PREFIX)) continue;
+      const mapped = originalToCanvas.get(k);
+      if (mapped !== undefined) entries.push([mapped, row[k]]);
+    }
+    return Object.fromEntries(entries);
+  });
+
+  const inferred = inferSchemaFromRows(rows);
+  const inferredNames = new Set(inferred.map((c) => c.name));
+  const fieldTypeOnly: ColumnSchema[] = [];
+  for (const canvasName of canvasToOriginal.keys()) {
+    if (!inferredNames.has(canvasName)) {
+      fieldTypeOnly.push({ name: canvasName, type: 'VARCHAR', nullable: true });
+    }
+  }
+
+  if (!fieldTypes) {
+    return { rows, schema: [...inferred, ...fieldTypeOnly], renamedColumns, keptTextNumbers: [] };
+  }
+
+  const keptTextNumbers: string[] = [];
+  const schema = [...inferred, ...fieldTypeOnly].map((col): ColumnSchema => {
+    const orig = canvasToOriginal.get(col.name) ?? col.name;
+    if (fieldTypes.get(orig) !== 'number') return col;
+    if (allFiniteDoubles(rows, col.name)) return { ...col, type: 'DOUBLE' };
+    keptTextNumbers.push(col.name);
+    return col;
+  });
+
+  return { rows, schema, renamedColumns, keptTextNumbers };
+}
+
+/** Format a SODA field name as safe inline Markdown for `format()` and `notice`. */
+function renderFieldNameInline(fieldName: string, singleLine: boolean): string {
+  if (fieldName === '') return '""';
+  if (singleLine) {
+    const cleaned = inlineUpstream(fieldName, 80);
+    return cleaned
+      ? markdown().inlineCode(cleaned).build()
+      : markdown().inlineCode(JSON.stringify(fieldName)).build();
+  }
+  if (/[\r\n]/.test(fieldName)) return escapeTableCell(fieldName);
+  return markdown().inlineCode(fieldName).build();
+}
+
+/** Concise notice sentence disclosing columns renamed during staging; empty when none. */
+function renamedColumnsNotice(renamed: readonly CanvasRenamedColumn[]): string {
+  if (renamed.length === 0) return '';
+  const preview = renamed
+    .slice(0, 5)
+    .map((c) => `${renderFieldNameInline(c.field_name, true)} → \`${c.canvas_name}\``);
+  const more = renamed.length > 5 ? ` and ${renamed.length - 5} more` : '';
+  const noun = renamed.length === 1 ? 'column was' : 'columns were';
+  return ` ${renamed.length} ${noun} renamed for canvas SQL (${preview.join(', ')}${more}; see canvas_renamed_columns).`;
+}
+
+/** Concise notice sentence when staged numeric columns stayed inferred (`TRY_CAST`); empty when all resolved cleanly. */
+function unresolvedTypesNotice(
+  unresolvedFieldTypes: boolean,
+  keptTextNumbers: readonly string[],
+): string {
+  if (unresolvedFieldTypes) {
+    return ' SODA omitted column type headers, so staged columns use inferred types: numeric strings may be VARCHAR (use TRY_CAST(col AS DOUBLE) in SQL) and all-null columns are omitted.';
+  }
+  if (keptTextNumbers.length === 0) return '';
+  const preview = keptTextNumbers.slice(0, 5).map((c) => `\`${c}\``);
+  const more = keptTextNumbers.length > 5 ? ` and ${keptTextNumbers.length - 5} more` : '';
+  const noun = keptTextNumbers.length === 1 ? 'Column' : 'Columns';
+  const verb = keptTextNumbers.length === 1 ? 'contains' : 'contain';
+  return ` ${noun} ${preview.join(', ')}${more} ${verb} non-numeric values and could not be staged as DOUBLE (check socrata_dataframe_describe and use TRY_CAST(col AS DOUBLE) in SQL).`;
 }
 
 /**
@@ -176,19 +445,21 @@ function typeMismatchRecovery(referenced: readonly ReferencedColumn[]): Recovery
 
 /**
  * Recovery for a `soql_error`, chosen by the upstream Socrata error code: a
- * parse error, an unknown identifier, an unknown function, and a type
- * mismatch each have a different fix. A type mismatch names the columns the
- * query references and their types, and an unknown column the field names
- * that resemble it, when the service read them (`data.referenced_columns`,
- * `data.similar_columns`). Undefined for codes without a specific fix — the
- * caller falls back to the declared generic recovery.
+ * parse error, an unknown identifier, an unknown function, a type mismatch,
+ * an ungrouped column, and an aggregate in an ungrouped context each have a
+ * different fix. A type mismatch names the columns the query references and
+ * their types, and an unknown column the field names that resemble it, when
+ * the service read them (`data.referenced_columns`, `data.similar_columns`).
+ * Undefined for codes without a specific fix — the caller falls back to the
+ * declared generic recovery.
  */
 function soqlRecovery(data: Record<string, unknown>): Recovery | undefined {
   const { socrataCode, column, referenced_columns: referenced, similar_columns: similar } = data;
   switch (socrataCode) {
     case 'query.compiler.malformed':
       return {
-        hint: 'Reference columns by API field name — field_name from socrata_get_dataset (cuisine_description, not "CUISINE DESCRIPTION"); a display label containing a space does not parse. Then check quoting: text values take closed single quotes (boro=\'Manhattan\').',
+        hint: "Reference columns by API field name — field_name from socrata_get_dataset (cuisine_description, not \"CUISINE DESCRIPTION\"); a display label containing a space does not parse. Check quoting: text values take closed single quotes (boro='Manhattan'), with embedded apostrophes doubled (dba='WENDY''S'). Omit clause keywords (SELECT, WHERE, GROUP BY, HAVING, ORDER BY) — pass only the expression for each parameter.",
+        literals: ["boro='Manhattan'", "dba='WENDY''S'"],
       };
     case 'query.soql.no-such-column': {
       const token = typeof column === 'string' && column ? inlineUpstream(column, 80) : undefined;
@@ -217,32 +488,124 @@ function soqlRecovery(data: Record<string, unknown>): Recovery | undefined {
         hint: 'SoQL has no function by that name. A cast is written col::type, such as col::number, not as a function. The functions SoQL supports are listed at https://dev.socrata.com/docs/functions/.',
         literals: ['col::type', 'col::number'],
       };
+    case 'query.soql.column-not-in-group-bys': {
+      const token = typeof column === 'string' && column ? inlineUpstream(column, 80) : undefined;
+      const lead = token
+        ? `Column "${token}" is not in group or aggregated.`
+        : 'A column in the query is not in group or aggregated.';
+      return {
+        hint: `${lead} Every non-aggregated expression in select and order must appear in group — omitting select expands to SELECT *. For example, pair select="boro, count(*) as n" with group="boro".`,
+        literals: [
+          ...(token ? [token] : []),
+          'SELECT *',
+          'select="boro, count(*) as n"',
+          'group="boro"',
+        ],
+      };
+    }
+    case 'query.soql.aggregate-in-ungrouped-context':
+      return {
+        hint: 'Aggregate functions are allowed in select, having, and grouped order — not in where. To filter on an aggregate, move the condition to having with group (e.g. select="boro, count(*) as n", group="boro", having="count(*) > 1").',
+        literals: ['select="boro, count(*) as n"', 'group="boro"', 'having="count(*) > 1"'],
+      };
     default:
       return;
   }
 }
 
+/** Conditional case-sensitivity guidance appended when a zero-row query filtered with `where`. */
+const TEXT_CASE_ADVICE =
+  '= and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').';
+
 /**
- * Recovery for a `not_tabular` asset the catalog lists as built on other
- * assets (a map or chart over its source table, a story over the tables it
- * embeds): every parent, in catalog order, and the portal to query it on.
- * Undefined when the error names no parent — the caller falls back to the
+ * Clause-aware zero-row notice when offset is 0 (or an offset query had 0
+ * total matches). Echoes supplied filters escaped for inline Markdown without
+ * blaming syntax or inferring column types from quoted literals.
+ */
+function zeroRowNotice(
+  datasetId: string,
+  clauses: {
+    where?: string | undefined;
+    search?: string | undefined;
+    having?: string | undefined;
+  },
+): string {
+  const { where, search, having } = clauses;
+  const filters: string[] = [];
+  if (where) filters.push(`WHERE ${escapeMarkdownInline(where)}`);
+  if (search) filters.push(`search "${escapeMarkdownInline(search)}"`);
+  if (having) filters.push(`HAVING ${escapeMarkdownInline(having)}`);
+
+  const lead = `No rows returned for dataset "${datasetId}"${filters.length > 0 ? ` with ${AND_LIST.format(filters)}` : ''}.`;
+  if (filters.length === 0) return lead;
+
+  if (filters.length === 1) {
+    if (where) {
+      return `${lead} Broaden where to match more rows. If filtering a text column, ${TEXT_CASE_ADVICE}`;
+    }
+    if (search) {
+      return `${lead} Try broader or alternate search terms, or use where for a field-specific filter.`;
+    }
+    return `${lead} Relax or remove having to inspect the aggregated results.`;
+  }
+
+  const actions = ['Test the filters separately'];
+  if (where) actions.push('broaden where');
+  if (search) actions.push('try broader search terms');
+  if (having) actions.push('relax having');
+  const textHint = where ? ` If filtering a text column in where, ${TEXT_CASE_ADVICE}` : '';
+  return `${lead} ${OR_LIST.format(actions)}.${textHint}`;
+}
+
+/** Non-tabular asset types whose page URL, file download, or external links live on `socrata_get_dataset`. */
+const GET_DATASET_DETAIL_BY_TYPE: Readonly<Record<string, string>> = {
+  file: 'its portal page URL and file download link',
+  href: 'its portal page URL and external links',
+  federated_href: 'its portal page URL and external links',
+  story: 'its portal page URL',
+};
+
+/**
+ * Recovery for a `not_tabular` asset: names parent tables when the catalog
+ * lists them, and directs callers to `socrata_get_dataset` for the portal page
+ * URL and any file or external links on `file`, `href`, `federated_href`, and
+ * `story` assets (preserving `only: "datasets"` guidance when there are no
+ * parents). Undefined when neither applies — the caller falls back to the
  * declared recovery.
  */
 function parentsRecovery(datasetId: string, data: Record<string, unknown>): Recovery | undefined {
   const { parent_dataset_ids: parents, asset_type: assetType, host } = data;
-  if (!Array.isArray(parents) || parents.length === 0) return;
   const type = typeof assetType === 'string' ? inlineUpstream(assetType) : undefined;
   const asset = type ? `is ${/^[aeiou]/i.test(type) ? 'an' : 'a'} ${type}` : 'is';
-  const target = parents.length === 1 ? 'that dataset_id' : 'one of those dataset_ids';
-  return {
-    hint: `${datasetId} ${asset} built on ${parents.join(', ')}; query ${target} on ${String(host)}.`,
-  };
+  const domain = typeof host === 'string' && host ? host : undefined;
+  const detail =
+    type && Object.hasOwn(GET_DATASET_DETAIL_BY_TYPE, type)
+      ? GET_DATASET_DETAIL_BY_TYPE[type]
+      : undefined;
+  const getDatasetCall =
+    detail && domain
+      ? `socrata_get_dataset with domain "${domain}" and dataset_id "${datasetId}" for ${detail}`
+      : undefined;
+
+  if (Array.isArray(parents) && parents.length > 0) {
+    const target = parents.length === 1 ? 'that dataset_id' : 'one of those dataset_ids';
+    const base = `${datasetId} ${asset} built on ${parents.join(', ')}; query ${target} on ${String(host)}`;
+    return {
+      hint: getDatasetCall ? `${base}, or call ${getDatasetCall}.` : `${base}.`,
+    };
+  }
+
+  if (getDatasetCall) {
+    return {
+      hint: `${datasetId} ${asset}. Call ${getDatasetCall}, or find a queryable table with socrata_find_datasets using only: "datasets".`,
+    };
+  }
+  return;
 }
 
 export const queryDataset = tool('socrata_query_dataset', {
   title: 'Query Dataset',
-  description: `Execute a SoQL query against a dataset on any Socrata portal. Use search for full-text lookup, or combine select/where/group/having/order. Returns rows and the assembled SoQL string. Use the API field name (field_name from socrata_get_dataset, e.g. cuisine_description), never the display label. SODA 2.1 sends numbers as strings, so check data_type for WHERE quoting. Number columns use bare literals (year=2023), Text columns use single-quoted strings (year='2023'). ${DATE_RULE} ${FIXED_RULE} To enumerate distinct values, use select="col, count(*) as n" with group="col" and order="n DESC". When the server has a canvas and more rows match past a full page, up to 50,000 matching rows spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.`,
+  description: `Execute a SoQL query against a dataset on any Socrata portal. Use search for full-text lookup, or combine select/where/group/having/order. Returns rows and the assembled SoQL string. Use the API field name (field_name from socrata_get_dataset, e.g. cuisine_description), never the display label. SODA 2.1 sends numbers as strings, so check data_type for WHERE quoting. Number columns use bare literals (year=2023), Text columns use single-quoted strings (year='2023'). ${DATE_RULE} ${FIXED_RULE} To enumerate distinct values, use select="col, count(*) as n" with group="col" and order="n DESC, col" (tie-breaking on the group column keeps offset pages stable). When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     domain: z
@@ -270,7 +633,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       .string()
       .optional()
       .describe(
-        `SoQL WHERE clause over API field names (field_name from socrata_get_dataset). Check column data_type there first — Number columns: year=2023, Text columns: year='2023'. An unquoted text value is read as a column name. ${DATE_RULE} ${FIXED_RULE} Operators: =, !=, >, <, LIKE, IN(...), BETWEEN, IS NULL, starts_with(), contains(), AND, OR, NOT.`,
+        `SoQL WHERE clause over API field names (field_name from socrata_get_dataset). Check column data_type there first — Number columns: year=2023, Text columns: year='2023'. An unquoted text value is read as a column name. Text filters with = and contains() are case-sensitive; use caseless_eq(col, 'value') or caseless_contains(col, 'value') for case-insensitive matches. ${DATE_RULE} ${FIXED_RULE} Operators: =, !=, >, <, LIKE, IN(...), BETWEEN, IS NULL, starts_with(), contains(), caseless_eq(), caseless_contains(), AND, OR, NOT.`,
       ),
     group: z
       .string()
@@ -286,7 +649,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       .string()
       .optional()
       .describe(
-        'SoQL ORDER BY clause over API field names or select aliases, e.g. "total_deaths DESC" or "date ASC".',
+        'SoQL ORDER BY clause over API field names or select aliases, e.g. "total_deaths DESC, state" or "date ASC, :id". SODA breaks sort ties arbitrarily per request, so keep one unique order across offset pages: append :id for plain rows where available, include all grouping expressions for grouped queries (e.g. "n DESC, col"), or include all distinct projected values for SELECT DISTINCT (:id and unprojected columns fail on DISTINCT, and :id fails on grouped queries). Even with a unique order, live updates can still shift pages between requests.',
       ),
     limit: cappedLimit({
       cap: QUERY_LIMIT_CAP,
@@ -294,31 +657,39 @@ export const queryDataset = tool('socrata_query_dataset', {
       defaultValue: 100,
       describe: (clamped) =>
         clamped
-          ? `Max rows to return (1–50,000). One call returns at most 5,000 rows: a larger limit is served as 5,000, with a notice naming the offset that continues when more rows match. Default 100. Use with offset for pagination. ${LIMIT_SPILL}`
-          : `Max rows to return (1–5000). Default 100. Use with offset for pagination. ${LIMIT_SPILL}`,
+          ? `Max rows to return (1–50,000). One call returns at most 5,000 rows: a larger limit is served as 5,000, with a notice naming the offset that continues when more rows match. Default 100. ${LIMIT_PAGING} ${LIMIT_SPILL}`
+          : `Max rows to return (1–5000). Default 100. ${LIMIT_PAGING} ${LIMIT_SPILL}`,
     }),
-    offset: z.number().int().min(0).default(0).describe('Row offset for pagination. Default 0.'),
+    offset: z
+      .number()
+      .int()
+      .min(0)
+      .default(0)
+      .describe(
+        'Row offset for pagination. Default 0. Keep one unique order across offset pages (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages) — without one, SODA can repeat or skip tied rows. Canvas staging also starts at this offset, excluding earlier rows when offset is positive; pass 0 to stage from the start.',
+      ),
     canvas_id: CanvasIdSchema.optional().describe(
-      'Optional 10-char DataCanvas token from a prior socrata_query_dataset or socrata_dataframe_describe call. Omit on first call to mint a fresh canvas. Large result sets spill here automatically unless stage is false.',
+      'Optional 10-char DataCanvas token from a prior socrata_query_dataset or socrata_dataframe_describe call. Omit on first call to mint a fresh canvas. Large result sets spill here automatically starting at offset unless stage is false.',
     ),
-    // A blank from a form client reads as unset. The name is lowercased before
-    // the check, so the advertised pattern admits the mixed-case form.
+    /**
+     * Mixed-case regex runs before lowercasing so tools/list admits mixed-case
+     * input; blank "" on this read-only tool drops via blank_as_absent.
+     */
     table_name: z
-      .preprocess(
-        (value) =>
-          value === '' ? undefined : typeof value === 'string' ? value.toLowerCase() : value,
-        z
-          .string()
-          .regex(
-            CANVAS_IDENTIFIER_REGEX,
-            'table_name takes letters, digits, and underscores, starting with a letter or underscore, 63 characters at most: ^[a-z_][a-z0-9_]{0,62}$ once lowercased.',
-          )
-          .refine((name) => !CANVAS_IDENTIFIER_REGEX.test(name) || canvasAcceptsTableName(name), {
-            error: (issue) =>
-              `table_name "${String(issue.input)}" is a SQL keyword, which the canvas refuses as a table name. Choose another name, such as one for the extract (crimes_2025).`,
-          })
-          .optional(),
+      .string()
+      .regex(
+        CANVAS_IDENTIFIER_REGEX,
+        'table_name takes letters, digits, and underscores, starting with a letter or underscore, 63 characters at most: ^[a-z_][a-z0-9_]{0,62}$ once lowercased.',
       )
+      .toLowerCase()
+      .refine(
+        (name) => !CANVAS_IDENTIFIER_REGEX.test(name) || canvasAcceptsIdentifier(name, 'table'),
+        {
+          error: (issue) =>
+            `table_name "${String(issue.input)}" is a SQL keyword, which the canvas refuses as a table name. Choose another name, such as one for the extract (crimes_2025).`,
+        },
+      )
+      .optional()
       .describe(
         'Name for the canvas table a spill stages: letters, digits, and underscores, starting with a letter or underscore, 63 characters at most; lowercased, and not a SQL keyword such as select or order. System catalog names such as pg_tables or information_schema skip staging and return the page with a notice. Defaults to a name derived from dataset_id (ijzp_q8t2_rows). A spill under a name the canvas already holds replaces that table, so give each extract its own name, with the same canvas_id, to keep several on one canvas.',
       ),
@@ -351,19 +722,42 @@ export const queryDataset = tool('socrata_query_dataset', {
       .string()
       .optional()
       .describe(
-        'DataCanvas token when results spilled. Pass to socrata_dataframe_query to run SQL over the staged rows in table_name — a bounded copy of the matching set (up to 50,000 rows, reported in canvas_row_count), not the full set when total_count exceeds that cap. Page with offset to reach rows beyond it.',
+        'DataCanvas token when results spilled. Pass to socrata_dataframe_query to run SQL over the staged rows in table_name — a bounded copy starting at canvas_offset (up to 50,000 rows, reported in canvas_row_count), not the full set when canvas_offset is positive or total_count exceeds canvas_offset + canvas_row_count. Pass offset 0 to stage from the start, or page with offset using one unique order (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages) to reach rows beyond it.',
       ),
     canvas_row_count: z
       .number()
       .optional()
       .describe(
-        'Rows staged onto the DataCanvas — a bounded copy of the matching result set (capped at 50,000). Fewer than total_count when the match exceeds the cap. Present only when canvas_id is.',
+        'Rows staged onto the DataCanvas — a bounded copy starting at canvas_offset (capped at 50,000 rows from that offset). Fewer than total_count when canvas_offset is positive or remaining rows exceed the cap. Present only when canvas_id is.',
+      ),
+    canvas_offset: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe(
+        'Starting row offset of the staged DataCanvas copy (matches the query offset, including 0). When positive, rows before this offset are excluded from table_name; rerun with offset 0 to stage from the start. Present only when canvas_id is.',
       ),
     table_name: z
       .string()
       .optional()
       .describe(
         'Canvas table holding the staged rows; present when canvas_id is. Use it as the FROM target in socrata_dataframe_query SQL; list its columns with socrata_dataframe_describe.',
+      ),
+    canvas_renamed_columns: z
+      .array(
+        z
+          .object({
+            field_name: z.string().describe('Original Socrata API field name.'),
+            canvas_name: z
+              .string()
+              .describe('Safe DuckDB column name staged in table_name for use in SQL.'),
+          })
+          .describe('Original SODA field name and its staged canvas column name.'),
+      )
+      .optional()
+      .describe(
+        'Columns renamed when staging onto the DataCanvas because the original SODA field name was reserved in SQL, blocked by the system-catalog gate, exceeded 63 characters, had non-identifier characters (such as :id), or collided case-insensitively. Present only when canvas_id is and at least one column was renamed.',
       ),
   }),
 
@@ -374,7 +768,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       .string()
       .optional()
       .describe(
-        'Guidance when the query returned zero rows (review the SoQL or broaden the filter; past offset 0, whether the offset passed the end of the match), or when more rows match past this page: how to page, naming the requested and served limit when a limit above the 5,000-row per-call cap was served as 5,000; the staged table to query when the result spilled, and the earlier table of that name it replaced; or why nothing was staged, naming a canvas_id or table_name that stage false left unused. Absent otherwise.',
+        'Guidance when the query returned zero rows (tailored to active where/search/having clauses, including case-sensitive text filter hints; past offset 0, whether the offset passed the end of the match, with unique-order paging guidance), or when more rows match past this page: how to page with one unique order (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages), naming the requested and served limit when a limit above the 5,000-row per-call cap was served as 5,000; the staged table to query when the result spilled, any earlier rows excluded when offset is positive (with offset 0 recovery), any earlier table of that name it replaced, any columns renamed for canvas SQL (canvas_renamed_columns), and a TRY_CAST(col AS DOUBLE) caveat when SODA omitted column type headers or a number column held non-numeric values; or why nothing was staged, naming a canvas_id or table_name that stage false left unused. Absent otherwise.',
       ),
     truncated: z
       .boolean()
@@ -399,7 +793,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The asset has no queryable rows: SODA refused row access (HTTP 403), as stories, measures, files, and links do, or answered with no fields, as maps, charts, calendars, and visualizations do. On either path data.dataset_id names the asset, and data.asset_type and data.parent_dataset_ids name its type and the tables it is built on, when the catalog lists them.',
       recovery:
-        'Find a queryable table with socrata_find_datasets using only: "datasets", then retry with its dataset_id and domain.',
+        'Call socrata_get_dataset with the same domain and dataset_id for the portal page URL and any file or external links, or find a queryable table with socrata_find_datasets using only: "datasets" and retry with its dataset_id and domain.',
     },
     {
       reason: 'not_found',
@@ -425,7 +819,7 @@ export const queryDataset = tool('socrata_query_dataset', {
     {
       reason: 'soql_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'SoQL syntax error, unknown column or function, or a type mismatch. data.socrataCode carries the upstream code and data.column the offending token when upstream names one. One bare row request reads the field types: on a type mismatch data.referenced_columns lists the fields the query names, with their SODA types; on an unknown column that upstream names, data.similar_columns lists the field names that resemble it. Each is absent when that read fails or nothing matches.',
+      when: 'SoQL syntax error, unknown column or function, type mismatch, or grouping/aggregate-context error. data.socrataCode carries the upstream code and data.column the offending token when upstream names one. One bare row request reads the field types: on a type mismatch data.referenced_columns lists the fields the query names, with their SODA types; on an unknown column that upstream names, data.similar_columns lists the field names that resemble it. Each is absent when that read fails or nothing matches.',
       recovery:
         "Check API field names (field_name) and data types with socrata_get_dataset. Text columns need single-quoted strings (year='2020'); Number columns use bare literals (year=2020).",
     },
@@ -466,18 +860,21 @@ export const queryDataset = tool('socrata_query_dataset', {
     const group = input.group?.trim() ? input.group : undefined;
     const having = input.having?.trim() ? input.having : undefined;
     const order = input.order?.trim() ? input.order : undefined;
+    const clauses = {
+      ...(search ? { search } : {}),
+      ...(select ? { select } : {}),
+      ...(where ? { where } : {}),
+      ...(group ? { group } : {}),
+      ...(having ? { having } : {}),
+      ...(order ? { order } : {}),
+    };
     let qResult: QueryResult;
     try {
       qResult = await svc.queryDataset(
         {
           domain,
           datasetId: input.dataset_id,
-          ...(search ? { search } : {}),
-          ...(select ? { select } : {}),
-          ...(where ? { where } : {}),
-          ...(group ? { group } : {}),
-          ...(having ? { having } : {}),
-          ...(order ? { order } : {}),
+          ...clauses,
           limit,
           offset: input.offset,
         },
@@ -534,23 +931,30 @@ export const queryDataset = tool('socrata_query_dataset', {
     if (rowCount === 0) {
       if (input.offset > 0 && total != null) {
         ctx.enrich.notice(
-          `The offset ${input.offset} is past the end of the ${total} matching ${total === 1 ? 'row' : 'rows'}. Page with an offset below ${total}.`,
+          `The offset ${input.offset} is past the end of the ${total} matching ${total === 1 ? 'row' : 'rows'}. Page with an offset below ${total}. ${UNIQUE_ORDER_PAGING}`,
         );
       } else if (input.offset > 0 && totalCount == null) {
         ctx.enrich.notice(
-          `No rows returned at offset ${input.offset}; the offset may be past the end of the matching rows, which could not be counted. Rerun with offset 0 to tell that apart from a filter that matches nothing.`,
+          `No rows returned at offset ${input.offset}; the offset may be past the end of the matching rows, which could not be counted. Rerun with offset 0 to tell that apart from a filter that matches nothing. ${UNIQUE_ORDER_PAGING}`,
         );
       } else {
-        ctx.enrich.notice(
-          `No rows returned for dataset "${input.dataset_id}"${where ? ` with WHERE ${escapeMarkdownInline(where)}` : ''}. Check field names and quoting with socrata_get_dataset, or broaden the filter.`,
-        );
+        ctx.enrich.notice(zeroRowNotice(input.dataset_id, { where, search, having }));
       }
     }
 
     // Stage the match on the DataCanvas when one is available, rows remain past
     // this page, and the caller did not opt out with stage: false.
     let spill:
-      | { canvasId: string; rowCount: number; tableName: string; replacedRowCount?: number }
+      | {
+          canvasId: string;
+          rowCount: number;
+          offset: number;
+          tableName: string;
+          replacedRowCount?: number;
+          renamedColumns: CanvasRenamedColumn[];
+          unresolvedFieldTypes: boolean;
+          keptTextNumbers: string[];
+        }
       | undefined;
     // Why nothing was staged: a spill that failed, or a caller-named canvas or table the call made none of.
     let notStaged: string | undefined;
@@ -574,60 +978,77 @@ export const queryDataset = tool('socrata_query_dataset', {
     if (truncated && reserved) {
       notStaged = `Nothing was staged because canvas SQL reserves "${tableName}" for the system catalog. Retry with a different table_name such as crimes_2024.`;
     } else if (canvas && truncated && input.stage) {
+      let instance: Awaited<ReturnType<typeof canvas.acquire>> | undefined;
       try {
-        const instance = await canvas.acquire(input.canvas_id, ctx);
+        // Resolve a caller-supplied canvas_id before spending a 50,000-row fetch;
+        // defer minting a fresh canvas until rows and stageable columns are ready
+        // so a failed fetch or computed-region-only projection leaks no canvas.
+        if (input.canvas_id) {
+          instance = await canvas.acquire(input.canvas_id, ctx);
+        }
         // Stage the wider matching set, not just this page: one SODA request
         // up to the safety cap, bounded by what is left of the call's
         // deadline. The inline `rows` above stay bounded by the served limit; only
-        // this copy holds the wider set the canvas advertises. Socrata system
-        // columns (`:@computed_region_*` and other `:`-prefixed keys) are not
-        // valid canvas identifiers and would fail registerTable — strip them
-        // from the staged projection; the inline `rows` keep every column.
+        // this copy holds the wider set the canvas advertises.
         const staged = await svc.fetchStagingRows(
           {
             domain: qResult.domain,
             datasetId: input.dataset_id,
-            ...(search ? { search } : {}),
-            ...(select ? { select } : {}),
-            ...(where ? { where } : {}),
-            ...(group ? { group } : {}),
-            ...(having ? { having } : {}),
-            ...(order ? { order } : {}),
+            ...clauses,
             offset: input.offset,
           },
           CANVAS_SPILL_MAX_ROWS,
           ctx,
         );
-        const canvasRows = staged.map((row) =>
-          Object.keys(row).some((k) => k.startsWith(':'))
-            ? Object.fromEntries(Object.entries(row).filter(([k]) => !k.startsWith(':')))
-            : row,
-        );
-        if (!qResult.fieldTypes) {
-          ctx.log.warning(
-            'SODA X-SODA2-Fields/X-SODA2-Types headers missing or malformed — spilled table uses inferred column types',
-            { datasetId: input.dataset_id, tableName },
-          );
+        if (staged.length === 0) {
+          notStaged = 'Nothing was staged: the staging request returned no rows.';
+        } else {
+          const isUnprojected = (!select || select.trim() === '*') && !group;
+          const effectiveFieldTypes =
+            qResult.fieldTypes ??
+            (isUnprojected
+              ? await svc.fetchViewsFieldTypes(qResult.domain, input.dataset_id, ctx)
+              : undefined);
+          const plan = buildStagingPlan(staged, effectiveFieldTypes);
+          if (!plan) {
+            notStaged =
+              'Nothing was staged: no stageable columns remained after excluding Socrata computed-region fields.';
+          } else {
+            if (!effectiveFieldTypes) {
+              ctx.log.warning(
+                'SODA X-SODA2-Fields/X-SODA2-Types headers missing or malformed — spilled table uses inferred column types',
+                { datasetId: input.dataset_id, tableName },
+              );
+            }
+            instance ??= await canvas.acquire(undefined, ctx);
+            // The table this spill replaces: one the canvas already holds under
+            // the name. A canvas this call minted holds none.
+            const [replaced] = instance.isNew
+              ? []
+              : await instance.describe({ tableName, signal: ctx.signal });
+            const registered = await instance.registerTable(tableName, plan.rows, {
+              schema: plan.schema,
+            });
+            spill = {
+              canvasId: instance.canvasId,
+              rowCount: registered.rowCount,
+              offset: input.offset,
+              tableName: registered.tableName,
+              ...(replaced ? { replacedRowCount: replaced.rowCount } : {}),
+              renamedColumns: plan.renamedColumns,
+              unresolvedFieldTypes: effectiveFieldTypes === undefined,
+              keptTextNumbers: plan.keptTextNumbers,
+            };
+            ctx.log.info('Spilled query result to DataCanvas', spill);
+          }
         }
-        // The table this spill replaces: one the canvas already holds under
-        // the name. A canvas this call minted holds none.
-        const [replaced] = instance.isNew
-          ? []
-          : await instance.describe({ tableName, signal: ctx.signal });
-        const registered = await instance.registerTable(tableName, canvasRows, {
-          schema: spillSchema(canvasRows, qResult.fieldTypes),
-        });
-        spill = {
-          canvasId: instance.canvasId,
-          rowCount: registered.rowCount,
-          tableName: registered.tableName,
-          ...(replaced ? { replacedRowCount: replaced.rowCount } : {}),
-        };
-        ctx.log.info('Spilled query result to DataCanvas', spill);
       } catch (err) {
         // Staging is best-effort: the inline page stands and the notice says
         // why nothing was staged. A cancelled call stays cancelled.
         ctx.signal.throwIfAborted();
+        if (instance?.isNew && typeof canvas.drop === 'function') {
+          await canvas.drop(instance.canvasId, ctx).catch(() => {});
+        }
         notStaged = notStagedNotice(err);
         ctx.log.warning('DataCanvas spillover failed', { error: String(err) });
       }
@@ -664,12 +1085,20 @@ export const queryDataset = tool('socrata_query_dataset', {
         spill?.replacedRowCount != null
           ? ` Replaced table "${spill.tableName}" (previously ${spill.replacedRowCount.toLocaleString()} rows).`
           : '';
+      const renamedNote = spill ? renamedColumnsNotice(spill.renamedColumns) : '';
+      const typesNote = spill
+        ? unresolvedTypesNotice(spill.unresolvedFieldTypes, spill.keptTextNumbers)
+        : '';
+      const stagedBounds =
+        spill && spill.offset > 0
+          ? `The staged copy starts at offset ${spill.offset} (excluding the ${spill.offset.toLocaleString()} earlier ${spill.offset === 1 ? 'row' : 'rows'}) and stops at ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows from that offset — rerun with offset 0 to stage from the start, or page with offset for rows beyond it.`
+          : `The staged copy stops at ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows; page with offset for rows beyond it.`;
       ctx.enrich.truncated({
         shown: rowCount,
         cap: limit,
         guidance: spill
-          ? `${more} Staged ${spill.rowCount.toLocaleString()} rows as table "${spill.tableName}" on canvas ${spill.canvasId}: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query.${replaced} The staged copy stops at ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows; page with offset for rows beyond it.`
-          : `${more}${notStaged ? ` ${notStaged}` : ''}${paging}`,
+          ? `${more} Staged ${spill.rowCount.toLocaleString()} rows as table "${spill.tableName}" on canvas ${spill.canvasId}: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query.${replaced}${renamedNote}${typesNote} ${stagedBounds} ${UNIQUE_ORDER_PAGING}`
+          : `${more}${notStaged ? ` ${notStaged}` : ''}${paging} ${UNIQUE_ORDER_PAGING}`,
       });
     } else if (notStaged) {
       ctx.enrich.notice(notStaged);
@@ -686,7 +1115,11 @@ export const queryDataset = tool('socrata_query_dataset', {
         ? {
             canvas_id: spill.canvasId,
             canvas_row_count: spill.rowCount,
+            canvas_offset: spill.offset,
             table_name: spill.tableName,
+            ...(spill.renamedColumns.length > 0
+              ? { canvas_renamed_columns: spill.renamedColumns }
+              : {}),
           }
         : {}),
     };
@@ -697,7 +1130,7 @@ export const queryDataset = tool('socrata_query_dataset', {
     lines.push(`**${result.row_count} rows** from \`${result.dataset_id}\` on ${result.domain}`);
     if (result.total_count != null) {
       lines.push(
-        `_Total matching rows: ${result.total_count.toLocaleString()} — paginate with offset or narrow the query._`,
+        `_Total matching rows: ${result.total_count.toLocaleString()} — paginate with offset using one unique order, or narrow the query._`,
       );
     }
     // Caller clauses (a where value like '*none*') read back verbatim.
@@ -708,9 +1141,20 @@ export const queryDataset = tool('socrata_query_dataset', {
           ? `${result.canvas_row_count.toLocaleString()} rows staged`
           : 'rows staged';
       const table = result.table_name ? ` as table \`${result.table_name}\`` : '';
+      const fromOffset = result.canvas_offset != null ? ` from offset ${result.canvas_offset}` : '';
+      const capNote =
+        result.canvas_offset != null && result.canvas_offset > 0
+          ? `bounded copy, up to ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows from that offset — earlier rows excluded; rerun with offset 0 to stage from the start, or page with offset using one unique order for any beyond the cap`
+          : `bounded copy, up to ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows; page with offset using one unique order for any beyond the cap`;
       lines.push(
-        `**Canvas ID:** ${result.canvas_id} — ${staged}${table}; list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query (bounded copy, up to ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows; page with offset for any beyond the cap)`,
+        `**Canvas ID:** ${result.canvas_id} — ${staged}${table}${fromOffset}; list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query (${capNote})`,
       );
+    }
+    if (result.canvas_renamed_columns && result.canvas_renamed_columns.length > 0) {
+      const pairs = result.canvas_renamed_columns.map(
+        (c) => `${renderFieldNameInline(c.field_name, false)} → \`${c.canvas_name}\``,
+      );
+      lines.push(`**Renamed canvas columns:** ${pairs.join(', ')}`);
     }
 
     if (result.rows.length === 0) {

@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } fr
 import { portalsResource } from '@/mcp-server/resources/definitions/portals.resource.js';
 import { listPortals } from '@/mcp-server/tools/definitions/list-portals.tool.js';
 import {
+  KNOWN_PORTAL_COUNT,
   normalizeDomain,
   resetPortalCountCache,
   SocrataService,
@@ -82,6 +83,8 @@ function redirectedResponse(res: Response, finalUrl: string): Response {
 const originOf = (input: unknown) => new URL(String(input)).origin;
 
 const DISCOVERY_ORIGIN = 'https://api.us.socrata.com';
+const EU_DISCOVERY_ORIGIN = 'https://api.eu.socrata.com';
+const DISCOVERY_ORIGINS = new Set([DISCOVERY_ORIGIN, EU_DISCOVERY_ORIGIN]);
 
 /** A Discovery `?ids=` response naming the portal that holds a dataset. */
 function discoveryIdsResponse(domain?: string, id = 'erm2-nwe9'): Response {
@@ -160,7 +163,7 @@ describe('SocrataService.fetchJson error classification', () => {
     expect(err.data).toMatchObject({ reason: 'not_tabular', status: 403 });
     expect(err.message).toContain('no queryable rows');
     // The 403 is requested once; the one other request is the Discovery lookup (#74).
-    const sodaCalls = fetchSpy.mock.calls.filter((c) => originOf(c[0]) !== DISCOVERY_ORIGIN);
+    const sodaCalls = fetchSpy.mock.calls.filter((c) => !DISCOVERY_ORIGINS.has(originOf(c[0])));
     expect(sodaCalls).toHaveLength(1);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
@@ -944,7 +947,7 @@ describe('SocrataService.queryDataset on an asset SODA answers with no fields (#
       Promise.resolve(catalogRecord({ type: 'map', parent_fxf: ['t6tk-mr48'] })),
   ) {
     fetchSpy.mockImplementation((input, init) => {
-      if (originOf(input) === DISCOVERY_ORIGIN) return discovery(input, init);
+      if (DISCOVERY_ORIGINS.has(originOf(input))) return discovery(input, init);
       return Promise.resolve(
         new URL(String(input)).searchParams.has('$query')
           ? jsonResponse([{ n: '1154' }], 200, 'OK', {
@@ -957,11 +960,11 @@ describe('SocrataService.queryDataset on an asset SODA answers with no fields (#
   }
 
   const discoveryCalls = () =>
-    fetchSpy.mock.calls.filter((c) => originOf(c[0]) === DISCOVERY_ORIGIN);
+    fetchSpy.mock.calls.filter((c) => DISCOVERY_ORIGINS.has(originOf(c[0])));
   const recountCalls = () =>
     fetchSpy.mock.calls.filter(
       (c) =>
-        originOf(c[0]) !== DISCOVERY_ORIGIN && new URL(String(c[0])).searchParams.has('$query'),
+        !DISCOVERY_ORIGINS.has(originOf(c[0])) && new URL(String(c[0])).searchParams.has('$query'),
     );
 
   const MAP = { domain: 'data.nj.gov', datasetId: 'a7mk-8suc', limit: 2 };
@@ -1021,38 +1024,43 @@ describe('SocrataService.queryDataset on an asset SODA answers with no fields (#
   });
 
   it.each([
-    ['a 404', () => jsonResponse({ error: 'Not found' }, 404, 'Not Found'), undefined],
-    ['a 403', () => htmlResponse(403, 'Forbidden'), undefined],
+    ['a 404', () => jsonResponse({ error: 'Not found' }, 404, 'Not Found'), undefined, 1],
+    ['a 403', () => htmlResponse(403, 'Forbidden'), undefined, 1],
     [
       'a 429',
       () => jsonResponse({ message: 'slow' }, 429, 'Too Many Requests', { 'Retry-After': '0' }),
       undefined,
+      1,
     ],
     [
       'a 5xx',
       () => new Response('oops', { status: 503, statusText: 'Service Unavailable' }),
       undefined,
+      1,
     ],
-    ['a non-JSON body', () => new Response('<html>catalog</html>', { status: 200 }), undefined],
+    ['a non-JSON body', () => new Response('<html>catalog</html>', { status: 200 }), undefined, 1],
     [
       'no record for the ID',
       () => jsonResponse({ results: [], resultSetSize: 0 }, 200, 'OK'),
       undefined,
+      2,
     ],
     [
       'a record with an empty parent_fxf',
       () => catalogRecord({ type: 'chart', parent_fxf: [] }),
       'chart',
+      1,
     ],
-    ['a record without type or parent_fxf', () => catalogRecord({}), undefined],
+    ['a record without type or parent_fxf', () => catalogRecord({}), undefined, 1],
     [
       'a record whose parent_fxf is not a list of IDs',
       () => catalogRecord({ type: 'map', parent_fxf: 't6tk-mr48' }),
       'map',
+      1,
     ],
   ])(
-    'still fails not_tabular, never not_found, when the lookup answers %s — one attempt, no parent named',
-    async (_l, discovery, assetType) => {
+    'still fails not_tabular, never not_found, when the lookup answers %s — no retries, no parent named',
+    async (_l, discovery, assetType, expectedLookups) => {
       route(
         () => emptyFieldsPage(2),
         () => Promise.resolve(discovery()),
@@ -1067,7 +1075,7 @@ describe('SocrataService.queryDataset on an asset SODA answers with no fields (#
         dataset_id: 'a7mk-8suc',
         ...(assetType ? { asset_type: assetType } : {}),
       });
-      expect(discoveryCalls()).toHaveLength(1);
+      expect(discoveryCalls()).toHaveLength(expectedLookups);
       expect(recountCalls()).toHaveLength(0);
     },
   );
@@ -1238,13 +1246,13 @@ describe('SocrataService.queryDataset on an asset SODA refuses row access (#74)'
   /** Every row request answers the 403; Discovery answers with `discovery`. */
   function route(discovery: (input: unknown, init?: RequestInit) => Promise<Response>) {
     fetchSpy.mockImplementation((input, init) =>
-      originOf(input) === DISCOVERY_ORIGIN ? discovery(input, init) : Promise.resolve(refusal()),
+      DISCOVERY_ORIGINS.has(originOf(input)) ? discovery(input, init) : Promise.resolve(refusal()),
     );
   }
 
-  const sodaCalls = () => fetchSpy.mock.calls.filter((c) => originOf(c[0]) !== DISCOVERY_ORIGIN);
+  const sodaCalls = () => fetchSpy.mock.calls.filter((c) => !DISCOVERY_ORIGINS.has(originOf(c[0])));
   const discoveryCalls = () =>
-    fetchSpy.mock.calls.filter((c) => originOf(c[0]) === DISCOVERY_ORIGIN);
+    fetchSpy.mock.calls.filter((c) => DISCOVERY_ORIGINS.has(originOf(c[0])));
 
   const STORY = { domain: 'data.ny.gov', datasetId: '9hpx-asd8', limit: 2 };
 
@@ -1326,24 +1334,29 @@ describe('SocrataService.queryDataset on an asset SODA refuses row access (#74)'
     );
 
   it.each([
-    ['a 404', () => jsonResponse({ error: 'Not found' }, 404, 'Not Found')],
-    ['the same 403', refusal],
-    ['a gateway 403', () => htmlResponse(403, 'Forbidden')],
-    ['a 429', () => jsonResponse({ message: 'slow' }, 429, 'Too Many Requests')],
-    ['a 5xx', () => new Response('oops', { status: 503, statusText: 'Service Unavailable' })],
-    ['a non-JSON body', () => new Response('<html>catalog</html>', { status: 200 })],
-    ['no record for the ID', () => jsonResponse({ results: [], resultSetSize: 0 }, 200, 'OK')],
-    ['a 422 whose body is the story record', () => storyRecordWith(422, 'Unprocessable Entity')],
+    ['a 404', () => jsonResponse({ error: 'Not found' }, 404, 'Not Found'), 1],
+    ['the same 403', refusal, 1],
+    ['a gateway 403', () => htmlResponse(403, 'Forbidden'), 1],
+    ['a 429', () => jsonResponse({ message: 'slow' }, 429, 'Too Many Requests'), 1],
+    ['a 5xx', () => new Response('oops', { status: 503, statusText: 'Service Unavailable' }), 1],
+    ['a non-JSON body', () => new Response('<html>catalog</html>', { status: 200 }), 1],
+    ['no record for the ID', () => jsonResponse({ results: [], resultSetSize: 0 }, 200, 'OK'), 2],
+    ['a 422 whose body is the story record', () => storyRecordWith(422, 'Unprocessable Entity'), 1],
     [
       'a 429 with Retry-After whose body is the story record',
       () => storyRecordWith(429, 'Too Many Requests', { 'Retry-After': '0' }),
+      1,
     ],
-    ['a 500 whose body is the story record', () => storyRecordWith(500, 'Internal Server Error')],
-    ['a 502 whose body is the story record', () => storyRecordWith(502, 'Bad Gateway')],
-    ['a JSON null', () => jsonResponse(null, 200, 'OK')],
+    [
+      'a 500 whose body is the story record',
+      () => storyRecordWith(500, 'Internal Server Error'),
+      1,
+    ],
+    ['a 502 whose body is the story record', () => storyRecordWith(502, 'Bad Gateway'), 1],
+    ['a JSON null', () => jsonResponse(null, 200, 'OK'), 1],
   ])(
-    'still fails not_tabular naming the ID when the lookup answers %s — one 403, one lookup',
-    async (_label, discovery) => {
+    'still fails not_tabular naming the ID when the lookup answers %s — one 403, bounded lookup',
+    async (_label, discovery, expectedLookups) => {
       route(() => Promise.resolve(discovery()));
 
       const err = await rejectionOf(svc.queryDataset(STORY, createMockContext()));
@@ -1354,7 +1367,7 @@ describe('SocrataService.queryDataset on an asset SODA refuses row access (#74)'
         '9hpx-asd8 on data.ny.gov has no queryable rows: SODA refused row access, as it does for a story, file, link, or other non-tabular asset.',
       );
       expect(sodaCalls()).toHaveLength(1);
-      expect(discoveryCalls()).toHaveLength(1);
+      expect(discoveryCalls()).toHaveLength(expectedLookups);
     },
   );
 
@@ -1482,8 +1495,9 @@ describe('SocrataService.listPortals portal-count cache', () => {
     const ctx = createMockContext();
     const portals = await svc.listPortals(ctx);
 
-    expect(portals).toHaveLength(39);
-    expect(fetchSpy).toHaveBeenCalledTimes(39);
+    expect(KNOWN_PORTAL_COUNT).toBe(61);
+    expect(portals).toHaveLength(KNOWN_PORTAL_COUNT);
+    expect(fetchSpy).toHaveBeenCalledTimes(KNOWN_PORTAL_COUNT);
     // Count query is scoped to dataset-type assets, count-only.
     for (const call of fetchSpy.mock.calls) {
       const url = String(call[0]);
@@ -1577,10 +1591,10 @@ describe('SocrataService.listPortals portal-count cache', () => {
 
     const ctx = createMockContext();
     await svc.listPortals(ctx);
-    expect(fetchSpy).toHaveBeenCalledTimes(39);
+    expect(fetchSpy).toHaveBeenCalledTimes(KNOWN_PORTAL_COUNT);
 
     const again = await svc.listPortals(ctx);
-    expect(fetchSpy).toHaveBeenCalledTimes(39);
+    expect(fetchSpy).toHaveBeenCalledTimes(KNOWN_PORTAL_COUNT);
     expect(again.find((p) => p.domain === 'data.cityofchicago.org')?.datasetCount).toBe(909);
   });
 
@@ -1597,7 +1611,7 @@ describe('SocrataService.listPortals portal-count cache', () => {
     const ctx = createMockContext();
     const portals = await svc.listPortals(ctx);
 
-    expect(portals).toHaveLength(39);
+    expect(portals).toHaveLength(KNOWN_PORTAL_COUNT);
     expect(portals.find((p) => p.domain === 'data.wa.gov')?.datasetCount).toBeNull();
     expect(portals.find((p) => p.domain === 'data.cityofchicago.org')?.datasetCount).toBe(909);
   });
@@ -1618,7 +1632,7 @@ describe('SocrataService.listPortals portal-count cache', () => {
     fetchSpy.mockReset();
     fetchSpy.mockImplementation(countResponder);
     const portals = await svc.listPortals(createMockContext());
-    expect(fetchSpy).toHaveBeenCalledTimes(39);
+    expect(fetchSpy).toHaveBeenCalledTimes(KNOWN_PORTAL_COUNT);
     expect(portals.find((p) => p.domain === 'data.cityofchicago.org')?.datasetCount).toBe(909);
   });
 
@@ -1633,10 +1647,216 @@ describe('SocrataService.listPortals portal-count cache', () => {
 
     await expect(first).rejects.toBe(cancellation);
     const portals = await second;
-    expect(portals).toHaveLength(39);
+    expect(portals).toHaveLength(KNOWN_PORTAL_COUNT);
     expect(portals.every((p) => p.datasetCount === null)).toBe(true);
     // One refresh for both calls: only its first chunk of 8 was asked before the abort.
     expect(fetchSpy).toHaveBeenCalledTimes(8);
+  });
+
+  it('rejects a waiting caller immediately when its own signal aborts while the leading refresh finishes (#59, #91)', async () => {
+    let releaseFirstChunk: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirstChunk = resolve;
+    });
+    fetchSpy.mockImplementation(async (input) => {
+      await gate;
+      return countResponder(input);
+    });
+
+    const first = svc.listPortals(createMockContext());
+    const waitingController = new AbortController();
+    const cancellation = new DOMException('Second caller aborted', 'AbortError');
+    const second = svc.listPortals(createMockContext({ signal: waitingController.signal }));
+
+    waitingController.abort(cancellation);
+    await expect(second).rejects.toBe(cancellation);
+
+    // Leading caller finishes uninterrupted and populates all 61 counts.
+    releaseFirstChunk?.();
+    const portals = await first;
+    expect(portals).toHaveLength(KNOWN_PORTAL_COUNT);
+    expect(portals.find((p) => p.domain === 'data.cityofchicago.org')?.datasetCount).toBe(909);
+  });
+
+  it('rejects an already-aborted caller immediately when joining an in-flight refresh (#59, #91)', async () => {
+    fetchSpy.mockImplementation(hangUntilAborted);
+    const leadingController = new AbortController();
+    const first = svc.listPortals(createMockContext({ signal: leadingController.signal }));
+
+    const alreadyAborted = new AbortController();
+    const cancellation = new DOMException('Already cancelled', 'AbortError');
+    alreadyAborted.abort(cancellation);
+
+    await expect(
+      svc.listPortals(createMockContext({ signal: alreadyAborted.signal })),
+    ).rejects.toBe(cancellation);
+
+    leadingController.abort(new DOMException('Cleanup', 'AbortError'));
+    await expect(first).rejects.toThrow();
+  });
+
+  // Characterization tests for existing #31 cache invariants before #90/#91 edits.
+  it('retains stale cached counts when a post-TTL refresh fails for some or all portals (#31, #91)', async () => {
+    vi.useFakeTimers();
+    try {
+      fetchSpy.mockImplementation(countResponder);
+      const initial = await svc.listPortals(createMockContext());
+      expect(initial.find((p) => p.domain === 'data.cityofchicago.org')?.datasetCount).toBe(909);
+      expect(initial.find((p) => p.domain === 'data.wa.gov')?.datasetCount).toBe(42);
+
+      // Advance past the 24-hour TTL so the next call triggers a refresh.
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 + 1);
+      fetchSpy.mockReset();
+      fetchSpy.mockImplementation((input) => {
+        const domain = new URL(String(input)).searchParams.get('domains') ?? '';
+        if (domain === 'data.cityofchicago.org') {
+          return Promise.resolve(jsonResponse({ error: 'Not found' }, 404, 'Not Found'));
+        }
+        if (domain === 'data.wa.gov') {
+          return Promise.resolve(jsonResponse({ results: [], resultSetSize: 1085 }, 200, 'OK'));
+        }
+        return Promise.resolve(jsonResponse({ results: [], resultSetSize: 55 }, 200, 'OK'));
+      });
+
+      const refreshed = await svc.listPortals(createMockContext());
+      // Failed domain retains its stale cached value (909); succeeded domains update.
+      expect(refreshed.find((p) => p.domain === 'data.cityofchicago.org')?.datasetCount).toBe(909);
+      expect(refreshed.find((p) => p.domain === 'data.wa.gov')?.datasetCount).toBe(1085);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('schedules a 5-minute retry window after an all-failed cold refresh instead of the 24-hour TTL (#31, #91)', async () => {
+    vi.useFakeTimers();
+    try {
+      // Every portal fails fast with a non-transient 404 → fetched === 0.
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(jsonResponse({ error: 'Not found' }, 404, 'Not Found')),
+      );
+      const failed = await svc.listPortals(createMockContext());
+      expect(failed.every((p) => p.datasetCount === null)).toBe(true);
+      const firstPassCalls = fetchSpy.mock.calls.length;
+
+      // Before 5 minutes: served from cache without hitting upstream again.
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 - 1);
+      await svc.listPortals(createMockContext());
+      expect(fetchSpy).toHaveBeenCalledTimes(firstPassCalls);
+
+      // At 5 minutes: retries immediately instead of waiting 24 hours.
+      fetchSpy.mockReset();
+      fetchSpy.mockImplementation(countResponder);
+      await vi.advanceTimersByTimeAsync(1);
+      const recovered = await svc.listPortals(createMockContext());
+      expect(fetchSpy).toHaveBeenCalledTimes(firstPassCalls);
+      expect(recovered.find((p) => p.domain === 'data.cityofchicago.org')?.datasetCount).toBe(909);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Reproducing tests for #90 and #91 curated catalog expansion and EU count routing.
+  it('lists 61 curated portals without data.michigan.gov, with all 15 US and 8 EU additions (#90, #91)', async () => {
+    const liveSampleCounts: Record<string, number> = {
+      'www.datos.gov.co': 8503,
+      'opendata.rdw.nl': 75,
+      'www.dati.lombardia.it': 3466,
+      'data.cityofnewyork.us': 2427,
+    };
+    fetchSpy.mockImplementation((input) => {
+      const domain = new URL(String(input)).searchParams.get('domains') ?? '';
+      return Promise.resolve(
+        jsonResponse({ results: [], resultSetSize: liveSampleCounts[domain] ?? 42 }, 200, 'OK'),
+      );
+    });
+
+    const portals = await svc.listPortals(createMockContext());
+    const byDomain = new Map(portals.map((p) => [p.domain, p]));
+
+    expect(portals).toHaveLength(61);
+    expect(fetchSpy).toHaveBeenCalledTimes(61);
+    // Removed / excluded dead or broken portals.
+    expect(byDomain.has('data.michigan.gov')).toBe(false);
+    expect(byDomain.has('www.datahub.va.gov')).toBe(false);
+    expect(byDomain.has('opendata.l-h.cat')).toBe(false);
+    // All 15 #91 US-catalog additions with canonical organization names.
+    const expectedUsAdditions: ReadonlyArray<[string, string]> = [
+      ['www.datos.gov.co', 'Government of Colombia (Datos Abiertos)'],
+      ['gnb.socrata.com', 'Government of New Brunswick'],
+      ['data.bayareametro.gov', 'Metropolitan Transportation Commission (Bay Area Metro)'],
+      ['health.data.ny.gov', 'New York State Department of Health'],
+      ['open.piercecountywa.gov', 'Pierce County, WA'],
+      ['healthdata.tn.gov', 'State of Tennessee Department of Health'],
+      ['data.novascotia.ca', 'Province of Nova Scotia'],
+      ['data.winnipeg.ca', 'City of Winnipeg'],
+      ['data.bloomington.in.gov', 'City of Bloomington, IN'],
+      ['data.transportation.gov', 'U.S. Department of Transportation'],
+      ['data.bts.gov', 'Bureau of Transportation Statistics'],
+      ['data.ramseycountymn.gov', 'Ramsey County, MN'],
+      ['data.buffalony.gov', 'City of Buffalo, NY'],
+      ['www.data.act.gov.au', 'Australian Capital Territory'],
+      ['data.everettwa.gov', 'City of Everett, WA'],
+    ];
+    for (const [domain, organization] of expectedUsAdditions) {
+      expect(byDomain.get(domain)).toMatchObject({ domain, organization });
+    }
+    // All 8 #90 EU-catalog additions with canonical organization names.
+    const expectedEuAdditions: ReadonlyArray<[string, string]> = [
+      ['www.dati.lombardia.it', 'Regione Lombardia'],
+      ['hub.dati.lombardia.it', 'Regione Lombardia (Open Data Hub)'],
+      ['analisi.transparenciacatalunya.cat', 'Generalitat de Catalunya'],
+      ['www.dati.friuliveneziagiulia.it', 'Regione Autonoma Friuli Venezia Giulia'],
+      ['cohesiondata.ec.europa.eu', 'European Commission (Cohesion Open Data)'],
+      ['opendata.camden.gov.uk', 'London Borough of Camden'],
+      ['opendata.rdw.nl', 'RDW (Netherlands Vehicle Authority)'],
+      ['data.cdp.net', 'CDP (Carbon Disclosure Project)'],
+    ];
+    for (const [domain, organization] of expectedEuAdditions) {
+      expect(byDomain.get(domain)).toMatchObject({ domain, organization });
+    }
+    // Public PortalEntry never exposes internal catalog routing metadata.
+    for (const portal of portals) {
+      expect('catalog' in portal).toBe(false);
+    }
+    expect(byDomain.get('www.datos.gov.co')?.datasetCount).toBe(8503);
+    expect(byDomain.get('opendata.rdw.nl')?.datasetCount).toBe(75);
+    expect(byDomain.get('www.dati.lombardia.it')?.datasetCount).toBe(3466);
+  });
+
+  it('fetches EU portal counts directly from api.eu.socrata.com without hitting US first (#90)', async () => {
+    const euDomains = new Set([
+      'www.dati.lombardia.it',
+      'hub.dati.lombardia.it',
+      'analisi.transparenciacatalunya.cat',
+      'www.dati.friuliveneziagiulia.it',
+      'cohesiondata.ec.europa.eu',
+      'opendata.camden.gov.uk',
+      'opendata.rdw.nl',
+      'data.cdp.net',
+    ]);
+    fetchSpy.mockImplementation((input) => {
+      const url = new URL(String(input));
+      const domain = url.searchParams.get('domains') ?? '';
+      if (euDomains.has(domain) && url.origin !== EU_DISCOVERY_ORIGIN) {
+        return Promise.resolve(
+          jsonResponse({ error: `Domain not found: ${domain}` }, 404, 'Not Found'),
+        );
+      }
+      return Promise.resolve(jsonResponse({ results: [], resultSetSize: 75 }, 200, 'OK'));
+    });
+
+    const portals = await svc.listPortals(createMockContext());
+
+    const usCalls = fetchSpy.mock.calls.filter((c) => originOf(c[0]) === DISCOVERY_ORIGIN);
+    const euCalls = fetchSpy.mock.calls.filter((c) => originOf(c[0]) === EU_DISCOVERY_ORIGIN);
+    expect(usCalls).toHaveLength(53);
+    expect(euCalls).toHaveLength(8);
+    expect(new Set(euCalls.map((c) => new URL(String(c[0])).searchParams.get('domains')))).toEqual(
+      euDomains,
+    );
+    for (const domain of euDomains) {
+      expect(portals.find((p) => p.domain === domain)?.datasetCount).toBe(75);
+    }
   });
 });
 
@@ -1716,6 +1936,7 @@ describe('SocrataService.getDataset views metadata', () => {
     ).toEqual({
       datasetId: 'ijzp-q8t2',
       domain: 'data.cityofchicago.org',
+      url: 'https://data.cityofchicago.org/d/ijzp-q8t2',
       name: '',
       tags: [],
       columns: [{ fieldName: 'date', dataType: 'calendar_date', nonNullCount: 3 }],
@@ -1870,6 +2091,429 @@ describe('SocrataService.getDataset views metadata', () => {
     // Unparseable non_null is omitted rather than becoming a NaN count.
     expect(meta.columns[0]?.nonNullCount).toBeUndefined();
   });
+
+  it('omits viewQuery, file, and externalUrls on a plain tabular views record (characterization)', async () => {
+    fetchSpy.mockResolvedValue(
+      jsonResponse(
+        {
+          id: '43nn-pn8j',
+          name: 'DOHMH New York City Restaurant Inspection Results',
+          assetType: 'dataset',
+          viewType: 'tabular',
+          columns: [{ fieldName: 'camis', dataTypeName: 'text' }],
+        },
+        200,
+        'OK',
+      ),
+    );
+
+    const meta = await svc.getDataset('data.cityofnewyork.us', '43nn-pn8j', createMockContext());
+
+    expect(meta).not.toHaveProperty('viewQuery');
+    expect(meta).not.toHaveProperty('file');
+    expect(meta).not.toHaveProperty('externalUrls');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  describe('viewQuery from /api/views/<id>.json queryString (#88)', () => {
+    const CHICAGO_QUERY =
+      'SELECT `name`, `job_titles`, `department`, `full_or_part_time`, `salary_or_hourly`, `typical_hours` AS `frequency_description`, `annual_salary`, `hourly_rate` WHERE upper(`full_or_part_time`) = "F" ORDER BY `name` ASC NULL LAST';
+    const WA_QUERY =
+      'SELECT `openedyear`, `business`, count(`id`) AS `id` GROUP BY `business`,`openedyear` ORDER BY `id` DESC NULL LAST';
+    const SF_MULTILINE_QUERY = [
+      'SELECT',
+      ...Array.from({ length: 49 }, (_, i) => `  \`col_${i + 1}\`${i < 48 ? ',' : ''}`),
+      'WHERE `primary_address_flag` IN ("Y")',
+    ].join('\n');
+
+    it.each([
+      [
+        'single-line filtered view (n4bx-5kf6)',
+        'data.cityofchicago.org',
+        'n4bx-5kf6',
+        'filter',
+        CHICAGO_QUERY,
+      ],
+      ['aggregated filtered view (k5r7-nvip)', 'data.wa.gov', 'k5r7-nvip', 'filter', WA_QUERY],
+      [
+        '51-line multiline filtered view (f2jc-ivnc)',
+        'data.sf.gov',
+        'f2jc-ivnc',
+        'filter',
+        SF_MULTILINE_QUERY,
+      ],
+      [
+        'non-filter asset carrying queryString',
+        'data.example.gov',
+        'abcd-1234',
+        'dataset',
+        'SELECT `a` WHERE `b` = 1',
+      ],
+      [
+        'view with omitted assetType carrying queryString',
+        'data.example.gov',
+        'abcd-5678',
+        undefined,
+        '  SELECT `a`  ',
+      ],
+    ])(
+      'copies queryString verbatim onto viewQuery for %s in one request',
+      async (_label, domain, id, assetType, queryString) => {
+        fetchSpy.mockResolvedValue(
+          jsonResponse(
+            {
+              id,
+              name: 'View',
+              ...(assetType ? { assetType } : {}),
+              queryString,
+              columns: [],
+            },
+            200,
+            'OK',
+          ),
+        );
+
+        const meta = await svc.getDataset(domain, id, createMockContext());
+
+        expect(meta.viewQuery).toBe(queryString);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      ['absent queryString on a filter (i98e-djp9)', { assetType: 'filter' }],
+      ['absent queryString on a dataset (43nn-pn8j)', { assetType: 'dataset' }],
+      ['empty queryString', { assetType: 'filter', queryString: '' }],
+      ['whitespace-only queryString', { assetType: 'filter', queryString: '  \n\t  ' }],
+      ['null queryString', { assetType: 'filter', queryString: null }],
+      ['non-string queryString', { assetType: 'filter', queryString: { select: '*' } }],
+    ])('omits viewQuery for %s', async (_label, extra) => {
+      fetchSpy.mockResolvedValue(
+        jsonResponse({ id: 'i98e-djp9', name: 'View', columns: [], ...extra }, 200, 'OK'),
+      );
+
+      const meta = await svc.getDataset('data.sf.gov', 'i98e-djp9', createMockContext());
+
+      expect(meta).not.toHaveProperty('viewQuery');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('url, file, and externalUrls from /api/views/<id>.json (#89)', () => {
+    it('builds url from normalized domain and canonical ID, including on aliases (5it6-gc2r -> t6tk-mr48)', async () => {
+      fetchSpy.mockResolvedValue(
+        jsonResponse(
+          {
+            id: 't6tk-mr48',
+            name: 'Vehicle Inspection Facility Locations',
+            assetType: 'dataset',
+            viewType: 'tabular',
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+
+      const meta = await svc.getDataset('https://DATA.NJ.GOV/', '5it6-gc2r', createMockContext());
+
+      expect(meta.datasetId).toBe('5it6-gc2r');
+      expect(meta.canonicalDatasetId).toBe('t6tk-mr48');
+      expect(meta.url).toBe('https://data.nj.gov/d/t6tk-mr48');
+      expect(meta).not.toHaveProperty('file');
+      expect(meta).not.toHaveProperty('externalUrls');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('builds file download metadata on a hosted file asset (7ruf-yihe) in one request', async () => {
+      fetchSpy.mockResolvedValue(
+        jsonResponse(
+          {
+            id: '7ruf-yihe',
+            name: 'NYS Open Data Program Overview',
+            assetType: 'file',
+            viewType: 'blobby',
+            blobId: '7bc69e70-7f8f-42be-9ef5-c01d3c2a56c8',
+            blobFilename: 'OpenDataProgramOverview v2.0 April 2026.pdf',
+            blobMimeType: 'application/pdf',
+            blobFileSize: 229223,
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+
+      const meta = await svc.getDataset('data.ny.gov', '7ruf-yihe', createMockContext());
+
+      expect(meta.url).toBe('https://data.ny.gov/d/7ruf-yihe');
+      expect(meta.file).toEqual({
+        url: 'https://data.ny.gov/api/views/7ruf-yihe/files/7bc69e70-7f8f-42be-9ef5-c01d3c2a56c8',
+        name: 'OpenDataProgramOverview v2.0 April 2026.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 229223,
+      });
+      expect(meta).not.toHaveProperty('externalUrls');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses canonical ID and URI-encodes blobId in file.url, preserves zero size, and omits invalid file metadata', async () => {
+      fetchSpy.mockResolvedValue(
+        jsonResponse(
+          {
+            id: 't6tk-mr48',
+            name: 'Alias File',
+            assetType: 'file',
+            blobId: '../bad/id?x=1#frag',
+            blobFilename: '   ',
+            blobMimeType: null,
+            blobFileSize: 0,
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+
+      const meta = await svc.getDataset('data.nj.gov', '5it6-gc2r', createMockContext());
+
+      expect(meta.file).toEqual({
+        url: 'https://data.nj.gov/api/views/t6tk-mr48/files/..%2Fbad%2Fid%3Fx%3D1%23frag',
+        sizeBytes: 0,
+      });
+
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            id: 'aaaa-1111',
+            name: 'Negative size file',
+            assetType: 'file',
+            blobId: 'abc-123',
+            blobFileSize: -5,
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+      const negMeta = await svc.getDataset('data.ny.gov', 'aaaa-1111', createMockContext());
+      expect(negMeta.file).toEqual({
+        url: 'https://data.ny.gov/api/views/aaaa-1111/files/abc-123',
+      });
+
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          { id: 'bbbb-2222', name: 'Blank blob', assetType: 'file', blobId: '  ', columns: [] },
+          200,
+          'OK',
+        ),
+      );
+      const blankMeta = await svc.getDataset('data.ny.gov', 'bbbb-2222', createMockContext());
+      expect(blankMeta).not.toHaveProperty('file');
+    });
+
+    it('collects and deduplicates externalUrls from accessPoints and additionalAccessPoints on link assets (c5dk-m6ea, w3qt-9btr)', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            id: 'c5dk-m6ea',
+            name: 'Citywide Crime Statistics',
+            assetType: 'href',
+            viewType: 'href',
+            metadata: {
+              accessPoints: {
+                shtml:
+                  'http://www1.nyc.gov/site/nypd/stats/crime-statistics/citywide-crime-stats.page',
+              },
+              additionalAccessPoints: [
+                {
+                  urls: {
+                    shtml:
+                      'http://www1.nyc.gov/site/nypd/stats/crime-statistics/citywide-crime-stats.page',
+                  },
+                },
+              ],
+            },
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+
+      const nyc = await svc.getDataset('data.cityofnewyork.us', 'c5dk-m6ea', createMockContext());
+      expect(nyc.url).toBe('https://data.cityofnewyork.us/d/c5dk-m6ea');
+      expect(nyc.externalUrls).toEqual([
+        'http://www1.nyc.gov/site/nypd/stats/crime-statistics/citywide-crime-stats.page',
+      ]);
+
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            id: 'w3qt-9btr',
+            name: 'Neighborhood Map Atlas Neighborhoods',
+            assetType: 'federated_href',
+            viewType: 'href',
+            metadata: {
+              accessPoints: {
+                'text/html':
+                  'https://data-seattlecitygis.opendata.arcgis.com/datasets/b4a142f592e94d39a3bf787f3c112c1d_0',
+              },
+              additionalAccessPoints: [
+                {
+                  urls: {
+                    'text/html':
+                      'https://data-seattlecitygis.opendata.arcgis.com/datasets/b4a142f592e94d39a3bf787f3c112c1d_0',
+                  },
+                  title: 'ArcGIS Hub Dataset',
+                },
+                {
+                  urls: {
+                    'application/json':
+                      'https://services.arcgis.com/ZOyb2t4B0UYuYNYH/arcgis/rest/services/nma_nhoods_sub/FeatureServer',
+                  },
+                  title: 'ArcGIS GeoService',
+                },
+                {
+                  urls: {
+                    'text/csv':
+                      'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/csv?layers=0',
+                  },
+                  title: 'CSV',
+                },
+                {
+                  urls: {
+                    'application/zip':
+                      'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/shapefile?layers=0',
+                  },
+                  title: 'Shapefile',
+                },
+                {
+                  urls: {
+                    'application/vnd.geo+json':
+                      'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/geojson?layers=0',
+                  },
+                  title: 'GeoJSON',
+                },
+                {
+                  urls: {
+                    'application/vnd.google-earth.kml+xml':
+                      'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/kml?layers=0',
+                  },
+                  title: 'KML',
+                },
+              ],
+            },
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+
+      const seattle = await svc.getDataset(
+        'cos-data.seattle.gov',
+        'w3qt-9btr',
+        createMockContext(),
+      );
+      expect(seattle.externalUrls).toEqual([
+        'https://data-seattlecitygis.opendata.arcgis.com/datasets/b4a142f592e94d39a3bf787f3c112c1d_0',
+        'https://services.arcgis.com/ZOyb2t4B0UYuYNYH/arcgis/rest/services/nma_nhoods_sub/FeatureServer',
+        'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/csv?layers=0',
+        'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/shapefile?layers=0',
+        'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/geojson?layers=0',
+        'https://data-seattlecitygis.opendata.arcgis.com/api/download/v1/items/b4a142f592e94d39a3bf787f3c112c1d/kml?layers=0',
+      ]);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('filters invalid, credentialed, and newline URLs, tolerates malformed nested entries and prototype keys, and skips non-link assets', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            id: 'aaaa-1111',
+            name: 'Link via viewType only',
+            viewType: 'href',
+            metadata: {
+              accessPoints: {
+                badJs: 'javascript:alert(1)',
+                badData: 'data:text/html,hi',
+                badFile: 'file:///etc/passwd',
+                badRel: '/relative/path',
+                badProtoRel: '//example.com/a',
+                badNoSlashes: 'https:example.com/a',
+                badUserPass: 'https://user:pass@example.com/x',
+                badUser: 'https://user@example.com/x',
+                badEmptyCred: 'https://:@example.com/x',
+                badLf: 'https://example.com/\nfoo',
+                badCrLf: 'https://example.com/\r\nfoo',
+                badTab: 'https://example.com/a\tb',
+                badNum: 42,
+                ['__proto__']: 'https://proto.example/a',
+                constructor: 'https://ctor.example/b',
+              },
+              additionalAccessPoints: [
+                null,
+                'not-an-object',
+                { urls: ['not-a-record'] },
+                {
+                  urls: {
+                    ok: 'https://example.com/path (1)/[a]/<x>?q=1',
+                    dup: 'https://proto.example/a',
+                  },
+                },
+              ],
+            },
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+
+      const link = await svc.getDataset('data.example.gov', 'aaaa-1111', createMockContext());
+      expect(link.externalUrls).toEqual([
+        'https://proto.example/a',
+        'https://ctor.example/b',
+        'https://example.com/path (1)/[a]/<x>?q=1',
+      ]);
+
+      // Empty surviving URLs omit externalUrls completely.
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            id: 'bbbb-2222',
+            name: 'All invalid links',
+            assetType: 'href',
+            metadata: { accessPoints: { bad: 'javascript:alert(1)' } },
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+      const emptyLink = await svc.getDataset('data.example.gov', 'bbbb-2222', createMockContext());
+      expect(emptyLink).not.toHaveProperty('externalUrls');
+
+      // Non-link asset ignores metadata.accessPoints.
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            id: 'cccc-3333',
+            name: 'Tabular asset',
+            assetType: 'dataset',
+            viewType: 'tabular',
+            metadata: { accessPoints: { html: 'https://example.com/should-not-emit' } },
+            columns: [],
+          },
+          200,
+          'OK',
+        ),
+      );
+      const tabular = await svc.getDataset('data.example.gov', 'cccc-3333', createMockContext());
+      expect(tabular).not.toHaveProperty('externalUrls');
+    });
+  });
 });
 
 describe('SocrataService.fetchStagingRows — one request per canvas copy (#51)', () => {
@@ -1971,7 +2615,7 @@ describe('SocrataService.fetchJson 404/429 classification (#27)', () => {
   /** Route SODA requests to `soda`, Discovery requests to an empty `?ids=` answer. */
   function routeSoda(soda: () => Response) {
     fetchSpy.mockImplementation((input) =>
-      Promise.resolve(originOf(input) === DISCOVERY_ORIGIN ? discoveryIdsResponse() : soda()),
+      Promise.resolve(DISCOVERY_ORIGINS.has(originOf(input)) ? discoveryIdsResponse() : soda()),
     );
   }
 
@@ -2076,8 +2720,10 @@ describe('SocrataService.fetchJson 404/429 classification (#27)', () => {
   });
 
   it('maps a Discovery "Domain not found" 404 to unknown_domain, carrying the upstream message', async () => {
-    fetchSpy.mockResolvedValue(
-      jsonResponse({ error: 'Domain not found: data.sandiego.gov' }, 404, 'Not Found'),
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(
+        jsonResponse({ error: 'Domain not found: data.sandiego.gov' }, 404, 'Not Found'),
+      ),
     );
 
     const err = await rejectionOf(
@@ -2086,7 +2732,10 @@ describe('SocrataService.fetchJson 404/429 classification (#27)', () => {
 
     expect(err.data).toMatchObject({ reason: 'unknown_domain' });
     expect(err.message).toContain('Domain not found: data.sandiego.gov');
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    // Queries US Discovery first, then falls back to EU Discovery on explicit Domain not found.
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(originOf(fetchSpy.mock.calls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+    expect(originOf(fetchSpy.mock.calls[1]?.[0])).toBe(EU_DISCOVERY_ORIGIN);
   });
 
   it.each([
@@ -2114,7 +2763,7 @@ describe('SocrataService.fetchJson 404/429 classification (#27)', () => {
       svc.queryDataset({ domain: 'data.cdc.gov', datasetId: 'bi63-dtpu' }, createMockContext()),
     );
 
-    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: '0' });
+    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: 0 });
     expect(JSON.stringify(err.data)).not.toContain('DOCTYPE');
     // Retryable: every attempt is spent (Retry-After: 0 keeps the waits at zero).
     expect(fetchSpy).toHaveBeenCalledTimes(4);
@@ -2142,7 +2791,7 @@ describe('SocrataService.fetchJson 404/429 classification (#27)', () => {
 
     await vi.advanceTimersByTimeAsync(30_000);
     const err = await settled;
-    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: '7' });
+    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: 7 });
   });
 
   it('maps a 400 without a SODA body to the generic InvalidParams path (regression)', async () => {
@@ -2181,14 +2830,14 @@ describe('SocrataService not_found enrichment and cross-portal lookup (#28)', ()
   /** SODA answers 404; Discovery answers with `discovery()`. */
   function route(discovery: () => Promise<Response> | Response) {
     fetchSpy.mockImplementation((input) =>
-      originOf(input) === DISCOVERY_ORIGIN
+      DISCOVERY_ORIGINS.has(originOf(input))
         ? Promise.resolve(discovery())
         : Promise.resolve(sodaNotFound()),
     );
   }
 
   const discoveryCalls = () =>
-    fetchSpy.mock.calls.filter((c) => originOf(c[0]) === DISCOVERY_ORIGIN);
+    fetchSpy.mock.calls.filter((c) => DISCOVERY_ORIGINS.has(originOf(c[0])));
 
   it('names the ID and queried domain, and the portal Discovery says holds the ID', async () => {
     route(() => discoveryIdsResponse('data.cityofnewyork.us'));
@@ -2713,7 +3362,7 @@ describe('SocrataService soql_error columns from one bare field-type read (#73)'
     ['an unknown function', SOQL_400.noSuchFunction, 'query.soql.no-such-function'],
     ['a parse error', SOQL_BODIES.malformed, 'query.compiler.malformed'],
     [
-      'an unmapped code naming a column',
+      'a column-not-in-group-bys error naming a column',
       {
         message:
           "Query coordinator error: query.soql.column-not-in-group-bys; Column 'beat' is not in group by",
@@ -2721,6 +3370,11 @@ describe('SocrataService soql_error columns from one bare field-type read (#73)'
         data: { column: 'beat' },
       },
       'query.soql.column-not-in-group-bys',
+    ],
+    [
+      'an aggregate-in-ungrouped-context error',
+      SOQL_400.whereAggregate,
+      'query.soql.aggregate-in-ungrouped-context',
     ],
     [
       'an unknown column without data.column',
@@ -2762,23 +3416,6 @@ describe('SocrataService soql_error columns from one bare field-type read (#73)'
     ],
     ['a 5xx', () => new Response('busy', { status: 503, statusText: 'Service Unavailable' })],
     [
-      'no X-SODA2-Types header',
-      () => jsonResponse([], 200, 'OK', { 'X-SODA2-Fields': '["district"]' }),
-    ],
-    [
-      'unpaired headers',
-      () =>
-        jsonResponse([], 200, 'OK', {
-          'X-SODA2-Fields': '["id","district"]',
-          'X-SODA2-Types': '["number"]',
-        }),
-    ],
-    [
-      'headers that are not JSON arrays',
-      () => jsonResponse([], 200, 'OK', { 'X-SODA2-Fields': 'district', 'X-SODA2-Types': 'text' }),
-    ],
-    ['no field headers at all', () => jsonResponse([], 200, 'OK')],
-    [
       'a SODA 403 that carries field headers',
       () =>
         jsonResponse(
@@ -2818,6 +3455,46 @@ describe('SocrataService soql_error columns from one bare field-type read (#73)'
       expect(err.data).toEqual(plainMismatch);
       expect(bareReads()).toHaveLength(1);
       expect(fetchSpy).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([
+    [
+      'no X-SODA2-Types header',
+      () => jsonResponse([], 200, 'OK', { 'X-SODA2-Fields': '["district"]' }),
+    ],
+    [
+      'unpaired headers',
+      () =>
+        jsonResponse([], 200, 'OK', {
+          'X-SODA2-Fields': '["id","district"]',
+          'X-SODA2-Types': '["number"]',
+        }),
+    ],
+    [
+      'headers that are not JSON arrays',
+      () => jsonResponse([], 200, 'OK', { 'X-SODA2-Fields': 'district', 'X-SODA2-Types': 'text' }),
+    ],
+    ['no field headers at all', () => jsonResponse([], 200, 'OK')],
+  ])(
+    'falls back once to /api/views and degrades cleanly when HTTP 200 bare read has %s and views fails (#80)',
+    async (_label, bare) => {
+      fetchSpy.mockImplementation((input) => {
+        if (isBareRead(input)) return Promise.resolve(bare());
+        if (new URL(String(input)).pathname.startsWith('/api/views/')) {
+          return Promise.resolve(new Response('down', { status: 503 }));
+        }
+        return Promise.resolve(jsonResponse(SOQL_400.districtEquals11, 400, 'Bad Request'));
+      });
+
+      const err = await rejectionOf(
+        svc.queryDataset({ ...CHICAGO, where: 'district = 11' }, createMockContext()),
+      );
+
+      expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(err.data).toEqual(plainMismatch);
+      expect(bareReads()).toHaveLength(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
     },
   );
 
@@ -2959,6 +3636,255 @@ describe('SocrataService soql_error columns from one bare field-type read (#73)'
       expect(result.rowCount).toBe(2);
       expect(result).not.toHaveProperty('totalCount');
       expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('headerless $limit=0 fallback to /api/views (#80)', () => {
+    const FDPT = { domain: 'data.cityofnewyork.us', datasetId: 'fdpt-nzk4', limit: 1 };
+    const FDPT_VIEWS = {
+      id: 'fdpt-nzk4',
+      columns: [
+        { fieldName: 'schooldbn', dataTypeName: 'text', renderTypeName: 'text' },
+        { fieldName: 'district', dataTypeName: 'number', renderTypeName: 'number' },
+        ...Array.from({ length: 15 }, (_, i) => ({
+          fieldName: `geapps_prog${i + 1}`,
+          dataTypeName: 'number',
+          renderTypeName: 'number',
+        })),
+        { fieldName: ':@computed_region_efsh_h5xi', dataTypeName: 'number' },
+        { fieldName: '', dataTypeName: 'text' },
+      ],
+    };
+
+    const isViewsRead = (input: unknown) =>
+      new URL(String(input)).pathname.startsWith('/api/views/');
+    const viewsReads = () => fetchSpy.mock.calls.filter((c) => isViewsRead(c[0]));
+
+    it('falls back to /api/views on headerless $limit=0 for type-mismatch and populates referenced_columns', async () => {
+      fetchSpy.mockImplementation((input) => {
+        if (isBareRead(input)) return Promise.resolve(jsonResponse([], 200, 'OK'));
+        if (isViewsRead(input)) return Promise.resolve(jsonResponse(FDPT_VIEWS, 200, 'OK'));
+        return Promise.resolve(
+          jsonResponse(
+            {
+              errorCode: 'query.soql.type-mismatch',
+              message: 'Type mismatch for op$=, is text; position: Map(row -> 1, column -> 15)',
+            },
+            400,
+            'Bad Request',
+          ),
+        );
+      });
+
+      const err = await rejectionOf(
+        svc.queryDataset({ ...FDPT, where: "geapps_prog1='abc'" }, createMockContext()),
+      );
+
+      expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(err.data).toEqual({
+        reason: 'soql_error',
+        socrataCode: 'query.soql.type-mismatch',
+        referenced_columns: [{ field_name: 'geapps_prog1', type: 'number' }],
+      });
+      expect(bareReads()).toHaveLength(1);
+      expect(viewsReads()).toHaveLength(1);
+      expect(String(viewsReads()[0]?.[0])).toBe(
+        'https://data.cityofnewyork.us/api/views/fdpt-nzk4.json',
+      );
+    });
+
+    it('falls back to /api/views on headerless $limit=0 for no-such-column and populates similar_columns', async () => {
+      fetchSpy.mockImplementation((input) => {
+        if (isBareRead(input)) return Promise.resolve(jsonResponse([], 200, 'OK'));
+        if (isViewsRead(input)) return Promise.resolve(jsonResponse(FDPT_VIEWS, 200, 'OK'));
+        return Promise.resolve(jsonResponse(noSuchColumn('geapps_prog'), 400, 'Bad Request'));
+      });
+
+      const err = await rejectionOf(
+        svc.queryDataset({ ...FDPT, select: 'geapps_prog' }, createMockContext()),
+      );
+
+      expect(err.data).toEqual({
+        reason: 'soql_error',
+        socrataCode: 'query.soql.no-such-column',
+        column: 'geapps_prog',
+        similar_columns: Array.from({ length: 15 }, (_, i) => `geapps_prog${i + 1}`),
+      });
+      expect(bareReads()).toHaveLength(1);
+      expect(viewsReads()).toHaveLength(1);
+    });
+
+    it('normalizes views calendar_date -> floating_timestamp and checkbox -> boolean, skipping : and blank fieldName', async () => {
+      const viewsBody = {
+        id: 'ijzp-q8t2',
+        columns: [
+          { fieldName: 'date', dataTypeName: 'calendar_date', renderTypeName: 'calendar_date' },
+          { fieldName: 'arrest', dataTypeName: 'checkbox', renderTypeName: 'checkbox' },
+          { fieldName: 'fallback_render', renderTypeName: 'number' },
+          { fieldName: 'fallback_default' },
+          { fieldName: ':@computed_region_awaf_s7ux', dataTypeName: 'number' },
+          { fieldName: '   ', dataTypeName: 'text' },
+        ],
+      };
+      fetchSpy.mockImplementation((input) => {
+        if (isBareRead(input)) return Promise.resolve(jsonResponse([], 200, 'OK'));
+        if (isViewsRead(input)) return Promise.resolve(jsonResponse(viewsBody, 200, 'OK'));
+        return Promise.resolve(jsonResponse(SOQL_400.districtEquals11, 400, 'Bad Request'));
+      });
+
+      const err = await rejectionOf(
+        svc.queryDataset(
+          {
+            ...CHICAGO,
+            where:
+              "date = 2025 AND arrest = 'yes' AND fallback_render = 'x' AND fallback_default = 1",
+          },
+          createMockContext(),
+        ),
+      );
+
+      expect(err.data?.referenced_columns).toEqual([
+        { field_name: 'date', type: 'floating_timestamp' },
+        { field_name: 'arrest', type: 'boolean' },
+        { field_name: 'fallback_render', type: 'number' },
+        { field_name: 'fallback_default', type: 'text' },
+      ]);
+    });
+
+    it('accepts a same-host alias views record and rejects an off-host mismatched views redirect', async () => {
+      const ALIAS = { domain: 'data.nj.gov', datasetId: '5it6-gc2r', limit: 1 };
+      fetchSpy.mockImplementation((input) => {
+        if (isBareRead(input)) return Promise.resolve(jsonResponse([], 200, 'OK'));
+        if (isViewsRead(input)) {
+          const res = jsonResponse(
+            { id: 't6tk-mr48', columns: [{ fieldName: 'district', dataTypeName: 'text' }] },
+            200,
+            'OK',
+          );
+          Object.defineProperty(res, 'url', {
+            value: 'https://data.nj.gov/api/views/5it6-gc2r.json',
+          });
+          return Promise.resolve(res);
+        }
+        return Promise.resolve(jsonResponse(SOQL_400.districtEquals11, 400, 'Bad Request'));
+      });
+
+      const okErr = await rejectionOf(
+        svc.queryDataset({ ...ALIAS, where: 'district = 11' }, createMockContext()),
+      );
+      expect(okErr.data?.referenced_columns).toEqual([{ field_name: 'district', type: 'text' }]);
+
+      fetchSpy.mockImplementation((input) => {
+        if (isBareRead(input)) return Promise.resolve(jsonResponse([], 200, 'OK'));
+        if (isViewsRead(input)) {
+          const res = jsonResponse(
+            { id: 't6tk-mr48', columns: [{ fieldName: 'district', dataTypeName: 'text' }] },
+            200,
+            'OK',
+          );
+          Object.defineProperty(res, 'url', {
+            value: 'https://elsewhere.example/api/views/5it6-gc2r.json',
+          });
+          return Promise.resolve(res);
+        }
+        return Promise.resolve(jsonResponse(SOQL_400.districtEquals11, 400, 'Bad Request'));
+      });
+
+      const rejectedErr = await rejectionOf(
+        svc.queryDataset({ ...ALIAS, where: 'district = 11' }, createMockContext()),
+      );
+      expect(rejectedErr.data).toEqual(plainMismatch);
+    });
+
+    it('shares the 15 s field-type budget across $limit=0 and the /api/views fallback', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation((input, init) => {
+        if (isBareRead(input))
+          return answerAfter(10_000, () => jsonResponse([], 200, 'OK'))(input, init);
+        if (isViewsRead(input)) return hangUntilAborted(input, init);
+        return Promise.resolve(jsonResponse(SOQL_400.districtEquals11, 400, 'Bad Request'));
+      });
+
+      const { state, outcome } = track(
+        svc.queryDataset({ ...CHICAGO, where: 'district = 11' }, createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(state.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(state.settled).toBe(true);
+      expect(((await outcome).error as McpError).data).toEqual(plainMismatch);
+      expect(bareReads()).toHaveLength(1);
+      expect(viewsReads()).toHaveLength(1);
+    });
+
+    it('fails as cancelled when the caller aborts during the /api/views fallback', async () => {
+      const controller = new AbortController();
+      const cancellation = new DOMException('Caller cancelled during views', 'AbortError');
+      fetchSpy.mockImplementation((input, init) => {
+        if (isBareRead(input)) return Promise.resolve(jsonResponse([], 200, 'OK'));
+        if (isViewsRead(input)) {
+          controller.abort(cancellation);
+          return hangUntilAborted(input, init);
+        }
+        return Promise.resolve(jsonResponse(noSuchColumn('geapps_prog'), 400, 'Bad Request'));
+      });
+
+      const err = await svc
+        .queryDataset(
+          { ...FDPT, select: 'geapps_prog' },
+          createMockContext({ signal: controller.signal }),
+        )
+        .catch((e: unknown) => e);
+
+      expect(err).toBe(cancellation);
+    });
+
+    it('skips /api/views when $limit=0 exhausts the full 15 s budget', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation((input, init) => {
+        if (isBareRead(input))
+          return answerAfter(15_000, () => jsonResponse([], 200, 'OK'))(input, init);
+        if (isViewsRead(input)) return Promise.resolve(jsonResponse(FDPT_VIEWS, 200, 'OK'));
+        return Promise.resolve(jsonResponse(SOQL_400.districtEquals11, 400, 'Bad Request'));
+      });
+
+      const { state, outcome } = track(
+        svc.queryDataset({ ...FDPT, where: "geapps_prog1='abc'" }, createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(15_000);
+
+      expect(state.settled).toBe(true);
+      expect(((await outcome).error as McpError).data).toEqual(plainMismatch);
+      expect(bareReads()).toHaveLength(1);
+      expect(viewsReads()).toHaveLength(0);
+    });
+
+    it('fetchViewsFieldTypes returns undefined for non-Socrata JSON, empty columns, non-200, or invalid datasetId', async () => {
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ id: 'fdpt-nzk4', columns: [] }, 200, 'OK'));
+      expect(
+        await svc.fetchViewsFieldTypes('data.cityofnewyork.us', 'fdpt-nzk4', createMockContext()),
+      ).toBeUndefined();
+
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          { id: 'not-4x4', columns: [{ fieldName: 'a', dataTypeName: 'text' }] },
+          200,
+          'OK',
+        ),
+      );
+      expect(
+        await svc.fetchViewsFieldTypes('data.cityofnewyork.us', 'fdpt-nzk4', createMockContext()),
+      ).toBeUndefined();
+
+      fetchSpy.mockResolvedValueOnce(new Response('not found', { status: 404 }));
+      expect(
+        await svc.fetchViewsFieldTypes('data.cityofnewyork.us', 'fdpt-nzk4', createMockContext()),
+      ).toBeUndefined();
+
+      expect(
+        await svc.fetchViewsFieldTypes('data.cityofnewyork.us', 'bad-id', createMockContext()),
+      ).toBeUndefined();
     });
   });
 });
@@ -3135,6 +4061,187 @@ describe('SocrataService catalog asset type and parent IDs (#68)', () => {
   });
 });
 
+describe('SocrataService.findDatasets description truncation (#87) and permalink URL (#89)', () => {
+  let fetchSpy: MockInstance<typeof fetch>;
+  const svc = new SocrataService();
+
+  beforeEach(() => {
+    mockGetServerConfig.mockReturnValue({ defaultDomain: 'data.seattle.gov' });
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  it('preserves raw HTML descriptions verbatim without setting truncation on short text (characterization)', async () => {
+    const html =
+      '<strong>Building</strong> <u><a href="https://data.sf.gov/d/i98e-djp9">permits</a></u>';
+    fetchSpy.mockResolvedValue(
+      jsonResponse(
+        {
+          results: [
+            {
+              resource: { id: 'i98e-djp9', name: 'Building Permits', description: html },
+              metadata: { domain: 'data.sf.gov' },
+              classification: {},
+            },
+          ],
+          resultSetSize: 1,
+        },
+        200,
+        'OK',
+      ),
+    );
+
+    const { results } = await svc.findDatasets(
+      { domain: 'data.sf.gov', query: 'permits' },
+      createMockContext(),
+    );
+
+    expect(results[0]?.description).toBe(html);
+    expect(results[0]).not.toHaveProperty('descriptionMayBeTruncated');
+    expect(results[0]).not.toHaveProperty('url');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('flags descriptionMayBeTruncated only when raw Discovery description.length === 4000 (#87)', async () => {
+    const midTagSuffix = '<u><a href="htt';
+    const exact4000MidTag = `${'a'.repeat(4000 - midTagSuffix.length)}${midTagSuffix}`;
+    const exact4000TrailingSpace = `${'b'.repeat(3999)} `;
+    const len3999 = 'c'.repeat(3999);
+    const len4001 = 'd'.repeat(4001);
+    expect(exact4000MidTag).toHaveLength(4000);
+    expect(exact4000TrailingSpace).toHaveLength(4000);
+
+    fetchSpy.mockResolvedValue(
+      jsonResponse(
+        {
+          results: [
+            {
+              resource: { id: 'i98e-djp9', name: 'Mid-tag 4000', description: exact4000MidTag },
+              metadata: { domain: 'data.sf.gov' },
+              classification: {},
+            },
+            {
+              resource: {
+                id: 'vbim-akqf',
+                name: 'Trailing-space 4000',
+                description: exact4000TrailingSpace,
+              },
+              metadata: { domain: 'data.cdc.gov' },
+              classification: {},
+            },
+            {
+              resource: { id: 'aaaa-3999', name: 'Len 3999', description: len3999 },
+              metadata: { domain: 'data.sf.gov' },
+              classification: {},
+            },
+            {
+              resource: { id: 'bbbb-4001', name: 'Len 4001', description: len4001 },
+              metadata: { domain: 'data.sf.gov' },
+              classification: {},
+            },
+            {
+              resource: { id: 'cccc-0000', name: 'Empty', description: '' },
+              metadata: { domain: 'data.sf.gov' },
+              classification: {},
+            },
+            {
+              resource: { id: 'dddd-0000', name: 'Absent' },
+              metadata: { domain: 'data.sf.gov' },
+              classification: {},
+            },
+            {
+              resource: { id: 'eeee-0000', name: 'Non-string', description: 4000 },
+              metadata: { domain: 'data.sf.gov' },
+              classification: {},
+            },
+          ],
+          resultSetSize: 7,
+        },
+        200,
+        'OK',
+      ),
+    );
+
+    const { results } = await svc.findDatasets({ query: 'permits' }, createMockContext());
+
+    expect(results.map((r) => [r.datasetId, r.descriptionMayBeTruncated])).toEqual([
+      ['i98e-djp9', true],
+      ['vbim-akqf', true],
+      ['aaaa-3999', undefined],
+      ['bbbb-4001', undefined],
+      ['cccc-0000', undefined],
+      ['dddd-0000', undefined],
+      ['eeee-0000', undefined],
+    ]);
+    expect(results[2]).not.toHaveProperty('descriptionMayBeTruncated');
+    expect(results[3]).not.toHaveProperty('descriptionMayBeTruncated');
+    expect(results[4]).not.toHaveProperty('descriptionMayBeTruncated');
+    expect(results[5]).not.toHaveProperty('descriptionMayBeTruncated');
+    expect(results[6]).not.toHaveProperty('descriptionMayBeTruncated');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      'standard /d/ permalink',
+      'https://data.ny.gov/d/7ruf-yihe',
+      'https://data.ny.gov/d/7ruf-yihe',
+    ],
+    [
+      'story permalink',
+      'https://data.ny.gov/stories/s/9hpx-asd8',
+      'https://data.ny.gov/stories/s/9hpx-asd8',
+    ],
+    [
+      'http permalink with Markdown punctuation',
+      'http://example.com/a (1)/[b]/<c>',
+      'http://example.com/a (1)/[b]/<c>',
+    ],
+    ['javascript scheme', 'javascript:alert(1)', undefined],
+    ['data scheme', 'data:text/html,hi', undefined],
+    ['file scheme', 'file:///etc/passwd', undefined],
+    ['relative path', '/d/7ruf-yihe', undefined],
+    ['protocol-relative', '//data.ny.gov/d/7ruf-yihe', undefined],
+    ['missing slashes', 'https:data.ny.gov/d/7ruf-yihe', undefined],
+    ['user:pass credentials', 'https://user:pass@data.ny.gov/d/7ruf-yihe', undefined],
+    ['user-only credentials', 'https://user@data.ny.gov/d/7ruf-yihe', undefined],
+    ['empty credentials marker', 'https://:@data.ny.gov/d/7ruf-yihe', undefined],
+    ['LF newline', 'https://example.com/\nfoo', undefined],
+    ['CRLF newline', 'https://example.com/\r\nfoo', undefined],
+    ['TAB character', 'https://example.com/a\tb', undefined],
+    ['blank string', '   ', undefined],
+    ['non-string permalink', 123, undefined],
+  ])('maps Discovery permalink for %s (#89)', async (_label, permalink, expected) => {
+    fetchSpy.mockResolvedValue(
+      jsonResponse(
+        {
+          results: [
+            {
+              resource: { id: '7ruf-yihe', name: 'Asset' },
+              metadata: { domain: 'data.ny.gov' },
+              classification: {},
+              permalink,
+            },
+          ],
+          resultSetSize: 1,
+        },
+        200,
+        'OK',
+      ),
+    );
+
+    const { results } = await svc.findDatasets({ query: 'asset' }, createMockContext());
+
+    if (expected) expect(results[0]?.url).toBe(expected);
+    else expect(results[0]).not.toHaveProperty('url');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('SocrataService.findDatasets Discovery request params (#54, #55)', () => {
   let fetchSpy: MockInstance<typeof fetch>;
   const svc = new SocrataService();
@@ -3280,8 +4387,8 @@ describe('hosts that do not serve the SODA API (#37, #38, #39)', () => {
   });
 
   const discoveryCalls = () =>
-    fetchSpy.mock.calls.filter((c) => originOf(c[0]) === DISCOVERY_ORIGIN);
-  const sodaCalls = () => fetchSpy.mock.calls.filter((c) => originOf(c[0]) !== DISCOVERY_ORIGIN);
+    fetchSpy.mock.calls.filter((c) => DISCOVERY_ORIGINS.has(originOf(c[0])));
+  const sodaCalls = () => fetchSpy.mock.calls.filter((c) => !DISCOVERY_ORIGINS.has(originOf(c[0])));
 
   /** Run a call under fake timers so every retry backoff elapses; return its McpError-or-Error. */
   async function settledUnderFakeTimers(run: () => Promise<unknown>): Promise<unknown> {
@@ -3409,7 +4516,7 @@ describe('hosts that do not serve the SODA API (#37, #38, #39)', () => {
     it('getDataset: a same-host views response without the requested id is not_found, not an empty success', async () => {
       fetchSpy.mockImplementation((input) =>
         Promise.resolve(
-          originOf(input) === DISCOVERY_ORIGIN
+          DISCOVERY_ORIGINS.has(originOf(input))
             ? discoveryIdsResponse(undefined, 'zzzz-9999')
             : jsonResponse({ columns: [] }, 200, 'OK'),
         ),
@@ -3423,7 +4530,8 @@ describe('hosts that do not serve the SODA API (#37, #38, #39)', () => {
       expect(err.message).toBe('Dataset zzzz-9999 not found on data.cdc.gov.');
       expect(err.data).toMatchObject({ reason: 'not_found', domain: 'data.cdc.gov' });
       expect(sodaCalls()).toHaveLength(1);
-      expect(discoveryCalls()).toHaveLength(1);
+      // Empty US 200 consults EU before concluding the ID is not indexed.
+      expect(discoveryCalls()).toHaveLength(2);
     });
 
     it('queryDataset: an off-host redirect to a non-array JSON page is unknown_domain on the first attempt', async () => {
@@ -3528,7 +4636,7 @@ describe('hosts that do not serve the SODA API (#37, #38, #39)', () => {
     function serve(views: () => Response) {
       fetchSpy.mockImplementation((input) =>
         Promise.resolve(
-          originOf(input) === DISCOVERY_ORIGIN
+          DISCOVERY_ORIGINS.has(originOf(input))
             ? discoveryIdsResponse(undefined, '5it6-gc2r')
             : views(),
         ),
@@ -3609,7 +4717,8 @@ describe('hosts that do not serve the SODA API (#37, #38, #39)', () => {
           dataset_id: '5it6-gc2r',
         });
         expect(sodaCalls()).toHaveLength(1);
-        expect(discoveryCalls()).toHaveLength(1);
+        // Empty US 200 consults EU before concluding the ID is not indexed.
+        expect(discoveryCalls()).toHaveLength(2);
       },
     );
 
@@ -3860,7 +4969,7 @@ describe('hosts that do not serve the SODA API (#37, #38, #39)', () => {
     function route(holder?: string) {
       fetchSpy.mockImplementation((input) =>
         Promise.resolve(
-          originOf(input) === DISCOVERY_ORIGIN
+          DISCOVERY_ORIGINS.has(originOf(input))
             ? discoveryIdsResponse(holder, 'zzzz-9999')
             : gateway403(),
         ),
@@ -4098,7 +5207,7 @@ describe('SocrataService per-call deadline (#59)', () => {
     const { value, error } = await outcome;
     expect(error).toBeUndefined();
     const portals = value as { domain: string; datasetCount: number | null }[];
-    expect(portals).toHaveLength(39);
+    expect(portals).toHaveLength(KNOWN_PORTAL_COUNT);
     expect(portals.every((p) => p.datasetCount === null)).toBe(true);
     // Only the first chunk of 8 was asked; nothing is sent once the deadline has passed.
     expect(fetchSpy).toHaveBeenCalledTimes(8);
@@ -4107,7 +5216,7 @@ describe('SocrataService per-call deadline (#59)', () => {
     fetchSpy.mockReset();
     fetchSpy.mockImplementation(countOf42);
     const next = await svc.listPortals(createMockContext());
-    expect(fetchSpy).toHaveBeenCalledTimes(39);
+    expect(fetchSpy).toHaveBeenCalledTimes(KNOWN_PORTAL_COUNT);
     expect(next.every((p) => p.datasetCount === 42)).toBe(true);
   });
 
@@ -4168,7 +5277,7 @@ describe('SocrataService per-call deadline (#59)', () => {
     const { error } = await outcome;
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
-      data: { reason: 'rate_limited', retryAfter: '1' },
+      data: { reason: 'rate_limited', retryAfter: 1 },
     });
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
@@ -4265,6 +5374,779 @@ describe('SocrataService per-call deadline (#59)', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect((await fresh.outcome).error).toMatchObject({
       data: { reason: 'retry_deadline_exceeded' },
+    });
+  });
+});
+
+describe('European Discovery catalog fallback and Discovery 404 gate (#90)', () => {
+  let fetchSpy: MockInstance<typeof fetch>;
+  const svc = new SocrataService();
+
+  /** Live capture from api.eu.socrata.com/api/catalog/v1?domains=opendata.rdw.nl&search_context=opendata.rdw.nl&limit=1. */
+  const RDW_EU_DISCOVERY_BODY = {
+    results: [
+      {
+        resource: {
+          name: 'Open Data RDW: Gekentekende_voertuigen',
+          id: 'm9d7-ebf2',
+          parent_fxf: [],
+          description: '',
+          type: 'dataset',
+          data_updated_at: '2026-12-28T07:30:58.000Z',
+          page_views: { page_views_total: 1954883 },
+          columns_field_name: ['kenteken', 'voertuigsoort', 'merk'],
+        },
+        classification: {
+          domain_category: 'Voertuigen',
+          domain_tags: ['kenteken'],
+        },
+        metadata: {
+          domain: 'opendata.rdw.nl',
+          license: 'Public Domain',
+        },
+      },
+    ],
+    resultSetSize: 212,
+    timings: { serviceMillis: 17, searchMillis: [6, 4] },
+    warnings: [],
+  };
+
+  /** Live capture from api.eu.socrata.com/api/catalog/v1?ids=m9d7-ebf2&limit=1. */
+  const RDW_EU_IDS_BODY = {
+    results: RDW_EU_DISCOVERY_BODY.results,
+    resultSetSize: 1,
+    timings: { serviceMillis: 18, searchMillis: [2, 4] },
+    warnings: [],
+  };
+
+  /** Live capture from api.us.socrata.com/api/catalog/v1?ids=m9d7-ebf2&limit=1 (and zzzz-9999). */
+  const EMPTY_DISCOVERY_BODY = {
+    results: [],
+    resultSetSize: 0,
+    timings: { serviceMillis: 32, searchMillis: [5, 5] },
+    warnings: [],
+  };
+
+  beforeEach(() => {
+    mockGetServerConfig.mockReturnValue({ defaultDomain: 'data.seattle.gov' });
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  describe('Discovery 404 gate and EU host classification', () => {
+    it.each([
+      ['generic JSON 404', () => jsonResponse({ error: 'Not found' }, 404, 'Not Found')],
+      ['HTML 404', () => htmlResponse(404, 'Not Found')],
+      [
+        'partial-prefix 404',
+        () => jsonResponse({ error: 'Domain not foundish' }, 404, 'Not Found'),
+      ],
+    ])(
+      'keeps Discovery %s as plain NotFound without unknown_domain and never retries EU',
+      async (_label, make) => {
+        fetchSpy.mockImplementation(() => Promise.resolve(make()));
+
+        const err = await rejectionOf(
+          svc.findDatasets({ domain: 'opendata.rdw.nl', query: 'voertuigen' }, createMockContext()),
+        );
+
+        expect(err.code).toBe(JsonRpcErrorCode.NotFound);
+        expect((err.data as Record<string, unknown>).reason).toBeUndefined();
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(originOf(fetchSpy.mock.calls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+      },
+    );
+
+    it.each([
+      ['with colon', 'Domain not found: opendata.rdw.nl'],
+      ['bare phrase', 'Domain not found'],
+      ['followed by space', 'Domain not found in catalog'],
+    ])('triggers EU fallback when US 404 detail matches Domain not found (%s)', async (_l, msg) => {
+      fetchSpy.mockImplementation((input) =>
+        Promise.resolve(
+          originOf(input) === DISCOVERY_ORIGIN
+            ? jsonResponse({ error: msg }, 404, 'Not Found')
+            : jsonResponse(RDW_EU_DISCOVERY_BODY, 200, 'OK'),
+        ),
+      );
+
+      const { results, totalCount } = await svc.findDatasets(
+        { domain: 'opendata.rdw.nl', limit: 1 },
+        createMockContext(),
+      );
+
+      expect(totalCount).toBe(212);
+      expect(results[0]?.datasetId).toBe('m9d7-ebf2');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps ENOTFOUND on api.eu.socrata.com transient (retried, never unknown_domain)', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation((input) =>
+        originOf(input) === DISCOVERY_ORIGIN
+          ? Promise.resolve(
+              jsonResponse({ error: 'Domain not found: opendata.rdw.nl' }, 404, 'Not Found'),
+            )
+          : Promise.reject(bunFetchError('ENOTFOUND', 'api.eu.socrata.com')),
+      );
+
+      const settled = svc.findDatasets({ domain: 'opendata.rdw.nl' }, createMockContext()).then(
+        () => new Error('expected rejection'),
+        (err: unknown) => err,
+      );
+      await vi.advanceTimersByTimeAsync(30_000);
+      const err = await settled;
+
+      expect(err).not.toMatchObject({ data: { reason: 'unknown_domain' } });
+      const euCalls = fetchSpy.mock.calls.filter((c) => originOf(c[0]) === EU_DISCOVERY_ORIGIN);
+      expect(euCalls).toHaveLength(4);
+    });
+
+    it('keeps a gateway 403 on api.eu.socrata.com as Forbidden rather than dataset not_found', async () => {
+      fetchSpy.mockImplementation((input) =>
+        Promise.resolve(
+          originOf(input) === DISCOVERY_ORIGIN
+            ? jsonResponse({ error: 'Domain not found: opendata.rdw.nl' }, 404, 'Not Found')
+            : gateway403(),
+        ),
+      );
+
+      const err = await rejectionOf(
+        svc.findDatasets({ domain: 'opendata.rdw.nl' }, createMockContext()),
+      );
+
+      expect(err.code).toBe(JsonRpcErrorCode.Forbidden);
+      expect((err.data as Record<string, unknown>).reason).toBeUndefined();
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('domain-scoped findDatasets US → EU fallback', () => {
+    it('falls back to EU on US Domain not found for opendata.rdw.nl and preserves every filter param', async () => {
+      fetchSpy.mockImplementation((input) =>
+        Promise.resolve(
+          originOf(input) === DISCOVERY_ORIGIN
+            ? jsonResponse({ error: 'Domain not found: opendata.rdw.nl' }, 404, 'Not Found')
+            : jsonResponse(RDW_EU_DISCOVERY_BODY, 200, 'OK'),
+        ),
+      );
+
+      const { results, totalCount } = await svc.findDatasets(
+        {
+          domain: 'https://OPENDATA.RDW.NL/',
+          query: 'voertuigen',
+          categories: ['Voertuigen', 'Verkeer'],
+          tags: ['kenteken', 'apk'],
+          only: 'datasets',
+          order: 'updated_at',
+          limit: 5,
+          offset: 10,
+        },
+        createMockContext(),
+      );
+
+      expect(totalCount).toBe(212);
+      expect(results[0]).toMatchObject({
+        datasetId: 'm9d7-ebf2',
+        domain: 'opendata.rdw.nl',
+        name: 'Open Data RDW: Gekentekende_voertuigen',
+        category: 'Voertuigen',
+        tags: ['kenteken'],
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const usUrl = new URL(String(fetchSpy.mock.calls[0]?.[0]));
+      const euUrl = new URL(String(fetchSpy.mock.calls[1]?.[0]));
+      expect(usUrl.origin).toBe(DISCOVERY_ORIGIN);
+      expect(euUrl.origin).toBe(EU_DISCOVERY_ORIGIN);
+      // Query string is preserved verbatim across US and EU.
+      expect(euUrl.search).toBe(usUrl.search);
+      expect(euUrl.searchParams.get('domains')).toBe('opendata.rdw.nl');
+      expect(euUrl.searchParams.get('search_context')).toBe('opendata.rdw.nl');
+      expect(euUrl.searchParams.getAll('categories')).toEqual(['Voertuigen', 'Verkeer']);
+      expect(euUrl.searchParams.getAll('tags')).toEqual(['kenteken', 'apk']);
+      expect(euUrl.searchParams.get('only')).toBe('datasets');
+      expect(euUrl.searchParams.get('order')).toBe('updated_at');
+      expect(euUrl.searchParams.get('limit')).toBe('5');
+      expect(euUrl.searchParams.get('offset')).toBe('10');
+    });
+
+    it('preserves DISCOVERY_DOMAIN_ALIASES and search_context across EU fallback', async () => {
+      fetchSpy.mockImplementation((input) =>
+        Promise.resolve(
+          originOf(input) === DISCOVERY_ORIGIN
+            ? jsonResponse({ error: 'Domain not found: data.seattle.gov' }, 404, 'Not Found')
+            : jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'),
+        ),
+      );
+
+      await svc.findDatasets({ domain: 'data.seattle.gov', query: 'fire' }, createMockContext());
+
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const euParams = new URL(String(fetchSpy.mock.calls[1]?.[0])).searchParams;
+      expect(euParams.get('domains')).toBe('data.seattle.gov,cos-data.seattle.gov');
+      expect(euParams.get('search_context')).toBe('data.seattle.gov');
+    });
+
+    it('stops at 1 request on a US domain-scoped hit without touching EU', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            results: [
+              {
+                resource: { id: 'erm2-nwe9', name: '311 Service Requests', type: 'dataset' },
+                metadata: { domain: 'data.cityofnewyork.us' },
+                classification: {},
+              },
+            ],
+            resultSetSize: 1,
+          },
+          200,
+          'OK',
+        ),
+      );
+
+      const { results, totalCount } = await svc.findDatasets(
+        { domain: 'data.cityofnewyork.us', query: '311' },
+        createMockContext(),
+      );
+
+      expect(totalCount).toBe(1);
+      expect(results[0]?.datasetId).toBe('erm2-nwe9');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(originOf(fetchSpy.mock.calls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+    });
+
+    it('queries both US and EU and returns unknown_domain when neither catalog indexes the domain', async () => {
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(
+          jsonResponse(
+            { error: 'Domain not found: not-a-socrata-portal.invalid' },
+            404,
+            'Not Found',
+          ),
+        ),
+      );
+
+      const err = await rejectionOf(
+        svc.findDatasets({ domain: 'not-a-socrata-portal.invalid' }, createMockContext()),
+      );
+
+      expect(err.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(err.data).toMatchObject({
+        reason: 'unknown_domain',
+        host: 'api.eu.socrata.com',
+      });
+      expect(err.message).toContain('Domain not found: not-a-socrata-portal.invalid');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(originOf(fetchSpy.mock.calls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+      expect(originOf(fetchSpy.mock.calls[1]?.[0])).toBe(EU_DISCOVERY_ORIGIN);
+    });
+
+    it.each([
+      [
+        '429',
+        () =>
+          jsonResponse({ error: 'Too many requests' }, 429, 'Too Many Requests', {
+            'Retry-After': '0',
+          }),
+        JsonRpcErrorCode.RateLimited,
+        'rate_limited',
+      ],
+      [
+        '503',
+        () => new Response('down', { status: 503, statusText: 'Service Unavailable' }),
+        JsonRpcErrorCode.ServiceUnavailable,
+        undefined,
+      ],
+      [
+        'generic 404',
+        () => jsonResponse({ error: 'Not found' }, 404, 'Not Found'),
+        JsonRpcErrorCode.NotFound,
+        undefined,
+      ],
+    ])(
+      'propagates EU %s failure after US Domain not found instead of returning unknown_domain',
+      async (_label, euResponse, expectedCode, expectedReason) => {
+        vi.useFakeTimers();
+        fetchSpy.mockImplementation((input) =>
+          Promise.resolve(
+            originOf(input) === DISCOVERY_ORIGIN
+              ? jsonResponse({ error: 'Domain not found: opendata.rdw.nl' }, 404, 'Not Found')
+              : euResponse(),
+          ),
+        );
+
+        const settled = rejectionOf(
+          svc.findDatasets({ domain: 'opendata.rdw.nl' }, createMockContext()),
+        );
+        await vi.advanceTimersByTimeAsync(30_000);
+        const err = await settled;
+
+        expect(err.code).toBe(expectedCode);
+        expect((err.data as Record<string, unknown>).reason).toBe(expectedReason);
+      },
+    );
+
+    it('never hits EU on a zero-match US 200 (seattle-zero-match-us capture)', async () => {
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK')),
+      );
+
+      const { results, totalCount } = await svc.findDatasets(
+        { domain: 'data.seattle.gov', query: 'zzzxxyyynomatch12345', limit: 1 },
+        createMockContext(),
+      );
+
+      expect(results).toEqual([]);
+      expect(totalCount).toBe(0);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(originOf(fetchSpy.mock.calls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+    });
+
+    it('never hits EU for unscoped search, US 429, US 5xx, US timeout, or US abort', async () => {
+      // Unscoped search stays US-only.
+      fetchSpy.mockResolvedValueOnce(jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'));
+      await svc.findDatasets({ query: 'rdw' }, createMockContext());
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(originOf(fetchSpy.mock.calls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+
+      // US 429 retries US only, never EU.
+      fetchSpy.mockReset();
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(
+          jsonResponse({ error: 'Slow down' }, 429, 'Too Many Requests', { 'Retry-After': '0' }),
+        ),
+      );
+      await rejectionOf(svc.findDatasets({ domain: 'opendata.rdw.nl' }, createMockContext()));
+      expect(fetchSpy.mock.calls.every((c) => originOf(c[0]) === DISCOVERY_ORIGIN)).toBe(true);
+
+      // US 5xx retries US only, never EU.
+      vi.useFakeTimers();
+      fetchSpy.mockReset();
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(new Response('oops', { status: 503, statusText: 'Service Unavailable' })),
+      );
+      const settled503 = rejectionOf(
+        svc.findDatasets({ domain: 'opendata.rdw.nl' }, createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(30_000);
+      await settled503;
+      expect(fetchSpy.mock.calls.every((c) => originOf(c[0]) === DISCOVERY_ORIGIN)).toBe(true);
+
+      // US timeout stays US only.
+      fetchSpy.mockReset();
+      fetchSpy.mockImplementation(hangUntilAborted);
+      const settledTimeout = rejectionOf(
+        svc.findDatasets({ domain: 'opendata.rdw.nl' }, createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(50_000);
+      const timeoutErr = await settledTimeout;
+      expect(timeoutErr.data).toMatchObject({
+        reason: 'retry_deadline_exceeded',
+        host: 'api.us.socrata.com',
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['us', 'eu'] as const)(
+      'propagates caller abort during %s findDatasets request without extra calls',
+      async (stage) => {
+        const controller = new AbortController();
+        const cancellation = new DOMException(`Cancelled during ${stage}`, 'AbortError');
+        const abortOrigin = stage === 'us' ? DISCOVERY_ORIGIN : EU_DISCOVERY_ORIGIN;
+        fetchSpy.mockImplementation((input, init) => {
+          if (originOf(input) === abortOrigin) {
+            controller.abort(cancellation);
+            return hangUntilAborted(input, init);
+          }
+          return Promise.resolve(
+            jsonResponse({ error: 'Domain not found: opendata.rdw.nl' }, 404, 'Not Found'),
+          );
+        });
+
+        await expect(
+          svc.findDatasets(
+            { domain: 'opendata.rdw.nl' },
+            createMockContext({ signal: controller.signal }),
+          ),
+        ).rejects.toBe(cancellation);
+        expect(fetchSpy).toHaveBeenCalledTimes(stage === 'us' ? 1 : 2);
+      },
+    );
+
+    it('shares one 50 s call deadline across US Domain not found and EU retry', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation((input, init) =>
+        originOf(input) === DISCOVERY_ORIGIN
+          ? answerAfter(40_000, () =>
+              jsonResponse({ error: 'Domain not found: opendata.rdw.nl' }, 404, 'Not Found'),
+            )(input, init)
+          : hangUntilAborted(input, init),
+      );
+
+      const { state, outcome } = track(
+        svc.findDatasets({ domain: 'opendata.rdw.nl' }, createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(49_999);
+      expect(state.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      const { error } = await outcome;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { reason: 'retry_deadline_exceeded', host: 'api.eu.socrata.com', deadlineMs: 50_000 },
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('two-stage lookupCatalogRecord (US → EU)', () => {
+    const sodaNotFound = () =>
+      jsonResponse(
+        { code: 'not_found', error: true, message: 'Cannot find view with id m9d7-ebf2' },
+        404,
+        'Not Found',
+      );
+
+    it('resolves found_on_domain from EU after US returns empty 200 (m9d7-ebf2 live captures)', async () => {
+      fetchSpy.mockImplementation((input) => {
+        const origin = originOf(input);
+        if (origin === DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'));
+        if (origin === EU_DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(RDW_EU_IDS_BODY, 200, 'OK'));
+        return Promise.resolve(sodaNotFound());
+      });
+
+      const err = await rejectionOf(
+        svc.getDataset('data.seattle.gov', 'm9d7-ebf2', createMockContext()),
+      );
+
+      expect(err.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(err.data).toMatchObject({
+        reason: 'not_found',
+        domain: 'data.seattle.gov',
+        dataset_id: 'm9d7-ebf2',
+        found_on_domain: 'opendata.rdw.nl',
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(originOf(fetchSpy.mock.calls[1]?.[0])).toBe(DISCOVERY_ORIGIN);
+      expect(originOf(fetchSpy.mock.calls[2]?.[0])).toBe(EU_DISCOVERY_ORIGIN);
+      expect(new URL(String(fetchSpy.mock.calls[2]?.[0])).searchParams.get('ids')).toBe(
+        'm9d7-ebf2',
+      );
+    });
+
+    it('resolves EU gateway 403 same-portal match to unknown_domain and query_rejected', async () => {
+      fetchSpy.mockImplementation((input) => {
+        const url = new URL(String(input));
+        if (url.origin === DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'));
+        if (url.origin === EU_DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(RDW_EU_IDS_BODY, 200, 'OK'));
+        return Promise.resolve(
+          url.search === '?%24limit=1' ? jsonResponse([], 200, 'OK') : gateway403(),
+        );
+      });
+
+      const getErr = await rejectionOf(
+        svc.getDataset('opendata.rdw.nl', 'm9d7-ebf2', createMockContext()),
+      );
+      expect(getErr.data).toMatchObject({ reason: 'unknown_domain', dataset_id: 'm9d7-ebf2' });
+
+      const queryErr = await rejectionOf(
+        svc.queryDataset(
+          { domain: 'opendata.rdw.nl', datasetId: 'm9d7-ebf2', select: 'kenteken' },
+          createMockContext(),
+        ),
+      );
+      expect(queryErr.data).toMatchObject({ reason: 'query_rejected', dataset_id: 'm9d7-ebf2' });
+    });
+
+    it('resolves not_tabular asset_type and parent_dataset_ids from EU after empty US 200', async () => {
+      const euMapRecord = {
+        results: [
+          {
+            resource: { id: 'eu01-map1', name: 'EU Map', type: 'map', parent_fxf: ['m9d7-ebf2'] },
+            metadata: { domain: 'opendata.rdw.nl' },
+          },
+        ],
+        resultSetSize: 1,
+      };
+      fetchSpy.mockImplementation((input) => {
+        const origin = originOf(input);
+        if (origin === DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'));
+        if (origin === EU_DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(euMapRecord, 200, 'OK'));
+        return Promise.resolve(
+          jsonResponse(
+            { error: true, message: 'no row or column access to non-tabular tables' },
+            403,
+            'Forbidden',
+          ),
+        );
+      });
+
+      const err = await rejectionOf(
+        svc.queryDataset(
+          { domain: 'opendata.rdw.nl', datasetId: 'eu01-map1' },
+          createMockContext(),
+        ),
+      );
+
+      expect(err.data).toMatchObject({
+        reason: 'not_tabular',
+        dataset_id: 'eu01-map1',
+        asset_type: 'map',
+        parent_dataset_ids: ['m9d7-ebf2'],
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it('resolves not_tabular asset_type and parent_dataset_ids on fieldless 200 from EU after empty US 200', async () => {
+      const euChartRecord = {
+        results: [
+          {
+            resource: {
+              id: 'eu02-chrt',
+              name: 'EU Chart',
+              type: 'chart',
+              parent_fxf: ['m9d7-ebf2'],
+            },
+            metadata: { domain: 'opendata.rdw.nl' },
+          },
+        ],
+        resultSetSize: 1,
+      };
+      fetchSpy.mockImplementation((input) => {
+        const origin = originOf(input);
+        if (origin === DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'));
+        if (origin === EU_DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(euChartRecord, 200, 'OK'));
+        return Promise.resolve(
+          jsonResponse([{}, {}], 200, 'OK', { 'X-SODA2-Fields': '[]', 'X-SODA2-Types': '[]' }),
+        );
+      });
+
+      const err = await rejectionOf(
+        svc.queryDataset(
+          { domain: 'opendata.rdw.nl', datasetId: 'eu02-chrt', limit: 2 },
+          createMockContext(),
+        ),
+      );
+
+      expect(err.data).toMatchObject({
+        reason: 'not_tabular',
+        host: 'opendata.rdw.nl',
+        dataset_id: 'eu02-chrt',
+        asset_type: 'chart',
+        parent_dataset_ids: ['m9d7-ebf2'],
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([
+      ['503', () => new Response('down', { status: 503, statusText: 'Service Unavailable' })],
+      [
+        '429',
+        () => jsonResponse({ message: 'slow' }, 429, 'Too Many Requests', { 'Retry-After': '0' }),
+      ],
+      ['404', () => jsonResponse({ error: 'Not found' }, 404, 'Not Found')],
+      ['non-JSON 200', () => new Response('not json', { status: 200 })],
+      ['JSON null', () => jsonResponse(null, 200, 'OK')],
+      ['missing results array', () => jsonResponse({ resultSetSize: 0 }, 200, 'OK')],
+    ])('never consults EU when US ?ids= lookup fails with %s', async (_label, usResponse) => {
+      fetchSpy.mockImplementation((input) => {
+        const origin = originOf(input);
+        if (origin === DISCOVERY_ORIGIN) return Promise.resolve(usResponse());
+        if (origin === EU_DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(RDW_EU_IDS_BODY, 200, 'OK'));
+        return Promise.resolve(sodaNotFound());
+      });
+
+      const err = await rejectionOf(
+        svc.getDataset('data.seattle.gov', 'm9d7-ebf2', createMockContext()),
+      );
+
+      expect((err.data as Record<string, unknown>).found_on_domain).toBeUndefined();
+      const discoveryCalls = fetchSpy.mock.calls.filter((c) =>
+        DISCOVERY_ORIGINS.has(originOf(c[0])),
+      );
+      expect(discoveryCalls).toHaveLength(1);
+      expect(originOf(discoveryCalls[0]?.[0])).toBe(DISCOVERY_ORIGIN);
+    });
+
+    it('shares one 2,500 ms lookup budget across US + EU combined', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation((input, init) => {
+        const origin = originOf(input);
+        if (origin === DISCOVERY_ORIGIN) {
+          return answerAfter(1_000, () => jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'))(
+            input,
+            init,
+          );
+        }
+        if (origin === EU_DISCOVERY_ORIGIN) return hangUntilAborted(input, init);
+        return Promise.resolve(sodaNotFound());
+      });
+
+      const { state, outcome } = track(
+        svc.getDataset('data.seattle.gov', 'm9d7-ebf2', createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(state.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(state.settled).toBe(true);
+      const { error } = await outcome;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'not_found', dataset_id: 'm9d7-ebf2' },
+      });
+      expect(((error as McpError).data as Record<string, unknown>).found_on_domain).toBeUndefined();
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it('skips EU when US spends the entire 2,500 ms lookup budget', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation((input, init) => {
+        const origin = originOf(input);
+        if (origin === DISCOVERY_ORIGIN) {
+          return answerAfter(2_500, () => jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'))(
+            input,
+            init,
+          );
+        }
+        if (origin === EU_DISCOVERY_ORIGIN)
+          return Promise.resolve(jsonResponse(RDW_EU_IDS_BODY, 200, 'OK'));
+        return Promise.resolve(sodaNotFound());
+      });
+
+      const { outcome } = track(
+        svc.getDataset('data.seattle.gov', 'm9d7-ebf2', createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(2_500);
+      await outcome;
+
+      const euCalls = fetchSpy.mock.calls.filter((c) => originOf(c[0]) === EU_DISCOVERY_ORIGIN);
+      expect(euCalls).toHaveLength(0);
+    });
+
+    it('caps US + EU lookup combined by the remaining call deadline when under 2,500 ms', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation((input, init) => {
+        const origin = originOf(input);
+        if (origin === DISCOVERY_ORIGIN) {
+          return answerAfter(400, () => jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'))(input, init);
+        }
+        if (origin === EU_DISCOVERY_ORIGIN) return hangUntilAborted(input, init);
+        return answerAfter(49_000, sodaNotFound)(input, init);
+      });
+
+      const { state, outcome } = track(
+        svc.getDataset('data.seattle.gov', 'm9d7-ebf2', createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(49_999);
+      expect(state.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(state.settled).toBe(true);
+      expect((await outcome).error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'not_found', dataset_id: 'm9d7-ebf2' },
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(['us', 'eu'] as const)(
+      'propagates caller abort during %s lookupCatalogRecord stage',
+      async (stage) => {
+        const controller = new AbortController();
+        const cancellation = new DOMException(`Cancelled lookup in ${stage}`, 'AbortError');
+        const abortOrigin = stage === 'us' ? DISCOVERY_ORIGIN : EU_DISCOVERY_ORIGIN;
+        fetchSpy.mockImplementation((input, init) => {
+          const origin = originOf(input);
+          if (origin === abortOrigin) {
+            controller.abort(cancellation);
+            return hangUntilAborted(input, init);
+          }
+          if (origin === DISCOVERY_ORIGIN) {
+            return Promise.resolve(jsonResponse(EMPTY_DISCOVERY_BODY, 200, 'OK'));
+          }
+          return Promise.resolve(sodaNotFound());
+        });
+
+        await expect(
+          svc.getDataset(
+            'data.seattle.gov',
+            'm9d7-ebf2',
+            createMockContext({ signal: controller.signal }),
+          ),
+        ).rejects.toBe(cancellation);
+        expect(fetchSpy).toHaveBeenCalledTimes(stage === 'us' ? 2 : 3);
+      },
+    );
+  });
+
+  describe('Discovery catalog response-shape and redirect validation (#90)', () => {
+    it('fails ServiceUnavailable instead of fabricating 0 results when EU fallback redirects off-host to non-Discovery JSON', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation((input) => {
+        if (originOf(input) === DISCOVERY_ORIGIN) {
+          return Promise.resolve(
+            jsonResponse({ error: 'Domain not found: unknown.example.test' }, 404, 'Not Found'),
+          );
+        }
+        const res = jsonResponse({ id: 'zzzz-9999', name: 'Off-Host' }, 200, 'OK');
+        Object.defineProperty(res, 'url', { value: 'https://other.example.test/page.json' });
+        return Promise.resolve(res);
+      });
+
+      const pending = rejectionOf(
+        svc.findDatasets({ domain: 'unknown.example.test', limit: 1 }, createMockContext()),
+      );
+      await vi.runAllTimersAsync();
+      const err = await pending;
+
+      expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(err.data?.reason).not.toBe('unknown_domain');
+      expect(err.data?.redirectedTo).toBe('other.example.test');
+    });
+
+    it('fails ServiceUnavailable when Discovery returns same-host JSON lacking a results array', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation(() => Promise.resolve(jsonResponse({ ok: true }, 200, 'OK')));
+
+      const pending = rejectionOf(svc.findDatasets({ query: 'crime' }, createMockContext()));
+      await vi.runAllTimersAsync();
+      const err = await pending;
+
+      expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(err.data?.reason).not.toBe('unknown_domain');
+    });
+
+    it('fails ServiceUnavailable rather than unknown_domain when Discovery redirects off-host to HTML', async () => {
+      vi.useFakeTimers();
+      fetchSpy.mockImplementation(() => {
+        const res = htmlResponse(200, 'OK');
+        Object.defineProperty(res, 'url', { value: 'https://login.example.test/' });
+        return Promise.resolve(res);
+      });
+
+      const pending = rejectionOf(svc.findDatasets({ query: 'crime' }, createMockContext()));
+      await vi.runAllTimersAsync();
+      const err = await pending;
+
+      expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(err.data?.reason).not.toBe('unknown_domain');
+      expect(err.data?.redirectedTo).toBe('login.example.test');
     });
   });
 });

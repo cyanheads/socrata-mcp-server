@@ -8,7 +8,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { listPortals } from '@/mcp-server/tools/definitions/list-portals.tool.js';
 import { contentText } from './content-text.js';
 
-vi.mock('@/services/socrata/socrata-service.js', () => ({
+vi.mock('@/services/socrata/socrata-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/socrata/socrata-service.js')>()),
   getSocrataService: vi.fn(),
 }));
 
@@ -36,7 +37,7 @@ describe('listPortals', () => {
     expect(getEnrichment(ctx)).toEqual({
       totalCount: 0,
       notice:
-        'No portals matched "\\[x\\](https://example.com)". Try a broader term or omit the query to list all portals.',
+        'No portals matched "\\[x\\](https://example.com)". Try a broader term, omit the query to list all curated portals, or search an unlisted portal directly by passing its domain to socrata_find_datasets.',
     });
   });
 
@@ -170,5 +171,59 @@ describe('listPortals', () => {
     const text = (blocks[0] as { text?: string }).text ?? '';
     expect(text).toContain('| data.seattle.gov | City of Seattle | 0 |');
     expect(text).toContain('| data.gov | — | unavailable |');
+  });
+
+  // Reproducing tests for #91 dynamic portal count, direct-domain guidance, and 2-page pagination.
+  it('describes the dynamic curated count (61) and direct domain search in socrata_find_datasets (#91)', () => {
+    expect(listPortals.description).toContain('curated list of 61 well-known portals');
+    expect(listPortals.description).toMatch(/unlisted portals.*domain.*socrata_find_datasets/i);
+  });
+
+  it('notes direct domain search in the empty-filter notice on both structuredContent and content[] (#91)', async () => {
+    const result = await runToolContract(listPortals, { query: 'xyznotreal' });
+    const sc = result.structuredContent as {
+      portals: unknown[];
+      totalCount: number;
+      notice?: string;
+    };
+    expect(sc.portals).toEqual([]);
+    expect(sc.totalCount).toBe(0);
+    expect(sc.notice).toMatch(/unlisted portal.*domain.*socrata_find_datasets/i);
+    expect(contentText(result)).toContain(`> ${sc.notice}`);
+  });
+
+  it('paginates 61 portals across page 1 (50) and page 2 (11) with exact totalCount and past-end notice (#91)', async () => {
+    const sixtyOne = Array.from({ length: 61 }, (_, i) => ({
+      domain: `data.portal${i}.gov`,
+      organization: `Portal ${i}`,
+      datasetCount: i + 1,
+    }));
+    mockListPortals.mockResolvedValue(sixtyOne);
+
+    const page1 = await runToolContract(listPortals, {});
+    const sc1 = page1.structuredContent as { portals: { domain: string }[]; totalCount: number };
+    expect(sc1.totalCount).toBe(61);
+    expect(sc1.portals).toHaveLength(50);
+    expect(sc1.portals[0]?.domain).toBe('data.portal0.gov');
+    expect(sc1.portals[49]?.domain).toBe('data.portal49.gov');
+
+    const page2 = await runToolContract(listPortals, { offset: 50 });
+    const sc2 = page2.structuredContent as { portals: { domain: string }[]; totalCount: number };
+    expect(sc2.totalCount).toBe(61);
+    expect(sc2.portals).toHaveLength(11);
+    expect(sc2.portals[0]?.domain).toBe('data.portal50.gov');
+    expect(sc2.portals[10]?.domain).toBe('data.portal60.gov');
+
+    const pastEnd = await runToolContract(listPortals, { offset: 61 });
+    const scEnd = pastEnd.structuredContent as {
+      portals: unknown[];
+      totalCount: number;
+      notice?: string;
+    };
+    expect(scEnd.portals).toEqual([]);
+    expect(scEnd.totalCount).toBe(61);
+    expect(scEnd.notice).toBe(
+      'The offset 61 is past the end of the 61 portals. Page with an offset below 61.',
+    );
   });
 });

@@ -12,6 +12,7 @@ import {
   type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { queryDataset } from '@/mcp-server/tools/definitions/query-dataset.tool.js';
 import { setCanvas } from '@/services/canvas-accessor.js';
@@ -19,6 +20,7 @@ import { contentText } from './content-text.js';
 import { readCodeEcho } from './read-code-echo.js';
 
 vi.mock('@/services/socrata/socrata-service.js', () => ({
+  COMPUTED_REGION_PREFIX: ':@computed_region_',
   getSocrataService: vi.fn(),
 }));
 
@@ -38,7 +40,12 @@ import { getSocrataService } from '@/services/socrata/socrata-service.js';
 
 const mockQueryDataset = vi.fn();
 const mockFetchStagingRows = vi.fn();
-const mockService = { queryDataset: mockQueryDataset, fetchStagingRows: mockFetchStagingRows };
+const mockFetchViewsFieldTypes = vi.fn();
+const mockService = {
+  queryDataset: mockQueryDataset,
+  fetchStagingRows: mockFetchStagingRows,
+  fetchViewsFieldTypes: mockFetchViewsFieldTypes,
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -46,11 +53,21 @@ beforeEach(() => {
   (getSocrataService as ReturnType<typeof vi.fn>).mockReturnValue(mockService);
   // Default: nothing to stage unless a canvas test supplies rows.
   mockFetchStagingRows.mockResolvedValue([]);
+  mockFetchViewsFieldTypes.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
   setCanvas(undefined);
 });
+
+const UNIQUE_ORDER_PAGING =
+  'Keep one unique order across offset pages (tie-break with :id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; restart at offset 0 if adding or changing order, and note live updates can still shift pages).';
+
+const LIMIT_PAGING_DESC =
+  'Use with offset and one unique order for pagination (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages).';
+
+const LIMIT_SPILL_DESC =
+  'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
 
 /** The text of a `format()` result. */
 function formatText(output: Parameters<NonNullable<typeof queryDataset.format>>[0]): string {
@@ -72,7 +89,7 @@ describe('queryDataset', () => {
     );
     expect(result.assembled_query).toBe("$where=name='*none*'");
     expect(getEnrichment(ctx).notice).toBe(
-      'No rows returned for dataset "kzjm-xkqj" with WHERE name=\'\\*none\\*\'. Check field names and quoting with socrata_get_dataset, or broaden the filter.',
+      'No rows returned for dataset "kzjm-xkqj" with WHERE name=\'\\*none\\*\'. Broaden where to match more rows. If filtering a text column, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').',
     );
     expect(mockQueryDataset.mock.calls[0]?.[0].where).toBe("name='*none*'");
   });
@@ -169,9 +186,11 @@ describe('queryDataset', () => {
       expect(sc.total_count).toBe(34);
       expect(sc.truncated).toBe(true);
       expect(sc.notice).toBe(
-        'Rows filled the limit — more rows may match (exact count in total_count). Page with offset or raise limit (max 5000).',
+        `Rows filled the limit — more rows may match (exact count in total_count). Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
       );
-      expect(contentText(result)).toContain('_Total matching rows: 34 — ');
+      expect(contentText(result)).toContain(
+        '_Total matching rows: 34 — paginate with offset using one unique order, or narrow the query._',
+      );
     });
 
     it('claims no exact count when the recount failed (#11)', async () => {
@@ -183,7 +202,7 @@ describe('queryDataset', () => {
       expect(sc).not.toHaveProperty('total_count');
       expect(sc.truncated).toBe(true);
       expect(sc.notice).toBe(
-        'Rows filled the limit — more rows may match. Page with offset or raise limit (max 5000).',
+        `Rows filled the limit — more rows may match. Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
       );
       expect(contentText(result)).not.toContain('total_count');
       expect(contentText(result)).not.toContain('Total matching rows');
@@ -275,15 +294,16 @@ describe('queryDataset', () => {
 
       const result = await runToolContract(queryDataset, args(999_999));
 
-      const notice =
-        'The offset 999999 is past the end of the 108992 matching rows. Page with an offset below 108992.';
+      const notice = `The offset 999999 is past the end of the 108992 matching rows. Page with an offset below 108992. ${UNIQUE_ORDER_PAGING}`;
       const sc = result.structuredContent as Record<string, unknown>;
       expect(sc.total_count).toBe(108_992);
       expect(sc.notice).toBe(notice);
       expect(sc).not.toHaveProperty('truncated');
       const text = contentText(result);
       expect(text).toContain(`> ${notice}`);
-      expect(text).toContain('_Total matching rows: 108,992 — ');
+      expect(text).toContain(
+        '_Total matching rows: 108,992 — paginate with offset using one unique order, or narrow the query._',
+      );
       expect(text).not.toContain('Check field names');
     });
 
@@ -293,7 +313,7 @@ describe('queryDataset', () => {
       const result = await runToolContract(queryDataset, args(2));
 
       expect((result.structuredContent as Record<string, unknown>).notice).toBe(
-        'The offset 2 is past the end of the 1 matching row. Page with an offset below 1.',
+        `The offset 2 is past the end of the 1 matching row. Page with an offset below 1. ${UNIQUE_ORDER_PAGING}`,
       );
     });
 
@@ -302,8 +322,7 @@ describe('queryDataset', () => {
 
       const result = await runToolContract(queryDataset, args(50));
 
-      const notice =
-        'No rows returned at offset 50; the offset may be past the end of the matching rows, which could not be counted. Rerun with offset 0 to tell that apart from a filter that matches nothing.';
+      const notice = `No rows returned at offset 50; the offset may be past the end of the matching rows, which could not be counted. Rerun with offset 0 to tell that apart from a filter that matches nothing. ${UNIQUE_ORDER_PAGING}`;
       const sc = result.structuredContent as Record<string, unknown>;
       expect(sc).not.toHaveProperty('total_count');
       expect(sc.notice).toBe(notice);
@@ -318,7 +337,7 @@ describe('queryDataset', () => {
       const sc = result.structuredContent as Record<string, unknown>;
       expect(sc).not.toHaveProperty('total_count');
       expect(sc.notice).toBe(
-        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'Atlantis\'. Check field names and quoting with socrata_get_dataset, or broaden the filter.',
+        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'Atlantis\'. Broaden where to match more rows. If filtering a text column, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').',
       );
     });
 
@@ -328,9 +347,290 @@ describe('queryDataset', () => {
       const result = await runToolContract(queryDataset, args(0, "boro='Atlantis'"));
 
       expect((result.structuredContent as Record<string, unknown>).notice).toBe(
-        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'Atlantis\'. Check field names and quoting with socrata_get_dataset, or broaden the filter.',
+        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'Atlantis\'. Broaden where to match more rows. If filtering a text column, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').',
       );
     });
+  });
+
+  describe('empty-result clause-aware notices and case-sensitive text guidance (#84)', () => {
+    const markdownIt = new MarkdownIt();
+    const BASE = { domain: 'data.cityofnewyork.us', dataset_id: '43nn-pn8j', limit: 3 };
+
+    function emptyResult(totalCount?: number) {
+      mockQueryDataset.mockResolvedValue({
+        rows: [],
+        rowCount: 0,
+        domain: 'data.cityofnewyork.us',
+        ...(totalCount != null ? { totalCount } : {}),
+        assembledQuery: '$limit=3',
+      });
+    }
+
+    it('documents case-sensitive text filters (= and contains()) and caseless_eq/caseless_contains in where description', () => {
+      const desc = queryDataset.input.shape.where.description ?? '';
+      expect(desc).toContain('case-sensitive');
+      expect(desc).toContain('contains()');
+      expect(desc).toContain('caseless_eq');
+      expect(desc).toContain('caseless_contains');
+      // Existing caveats and examples remain intact.
+      expect(desc).toContain('field_name from socrata_get_dataset');
+      expect(desc).toContain('year=2023');
+      expect(desc).toContain("year='2023'");
+      expect(desc).toContain('starts_with()');
+    });
+
+    it.each([
+      ['text filter', "boro='MANHATTAN'"],
+      ['numeric filter', 'score > 99999'],
+      ['quoted ISO date filter', "inspection_date >= '2099-01-01'"],
+    ])(
+      'where alone (%s) gives conditional text-case advice without blaming syntax or inferring column types',
+      async (_label, where) => {
+        emptyResult();
+        const result = await runToolContract(queryDataset, { ...BASE, where });
+        const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+        const text = contentText(result);
+
+        expect(notice).toBe(
+          `No rows returned for dataset "43nn-pn8j" with WHERE ${where}. Broaden where to match more rows. If filtering a text column, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, 'value') or caseless_contains(col, 'value').`,
+        );
+        expect(notice).not.toContain('Check field names and quoting');
+        expect(text).toContain(`> ${notice}`);
+        expect(text).toContain('count(*)');
+        expect(text).not.toContain('count(\\*)');
+      },
+    );
+
+    it('search alone echoes search and suggests broader terms or where without text-case advice', async () => {
+      emptyResult();
+      const result = await runToolContract(queryDataset, { ...BASE, search: 'nonexistentxyz' });
+      const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+      const text = contentText(result);
+
+      expect(notice).toBe(
+        'No rows returned for dataset "43nn-pn8j" with search "nonexistentxyz". Try broader or alternate search terms, or use where for a field-specific filter.',
+      );
+      expect(notice).not.toContain('Check field names');
+      expect(notice).not.toContain('caseless_eq');
+      expect(notice).not.toContain('having');
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it.each([
+      [
+        'grouped having',
+        { select: 'boro, count(*) as n', group: 'boro', having: 'count(*) > 999999' },
+      ],
+      [
+        'aggregate-only having without group',
+        { select: 'count(*) as n', having: 'count(*) > 999999' },
+      ],
+    ])(
+      'having alone (%s) echoes escaped HAVING and suggests relaxing or removing having',
+      async (_label, clauses) => {
+        emptyResult();
+        const result = await runToolContract(queryDataset, { ...BASE, ...clauses });
+        const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+        const text = contentText(result);
+
+        expect(notice).toBe(
+          'No rows returned for dataset "43nn-pn8j" with HAVING count(\\*) > 999999. Relax or remove having to inspect the aggregated results.',
+        );
+        expect(notice).not.toContain('Check field names');
+        expect(notice).not.toContain('caseless_eq');
+        expect(notice).not.toContain('search');
+        expect(text).toContain(`> ${notice}`);
+      },
+    );
+
+    it('where + search echoes both, advises testing separately, and includes conditional text-case advice', async () => {
+      emptyResult();
+      const result = await runToolContract(queryDataset, {
+        ...BASE,
+        where: "boro='MANHATTAN'",
+        search: 'pizza',
+      });
+      const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+      const text = contentText(result);
+
+      expect(notice).toBe(
+        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'MANHATTAN\' and search "pizza". Test the filters separately, broaden where, or try broader search terms. If filtering a text column in where, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').',
+      );
+      expect(notice).not.toContain('having');
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it('where + having echoes both, advises testing separately, and includes conditional text-case advice', async () => {
+      emptyResult();
+      const result = await runToolContract(queryDataset, {
+        ...BASE,
+        select: 'boro, count(*) as n',
+        where: "boro='MANHATTAN'",
+        group: 'boro',
+        having: 'count(*) > 10',
+      });
+      const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+      const text = contentText(result);
+
+      expect(notice).toBe(
+        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'MANHATTAN\' and HAVING count(\\*) > 10. Test the filters separately, broaden where, or relax having. If filtering a text column in where, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').',
+      );
+      expect(notice).not.toContain('search');
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it('search + having echoes both and omits where text-case advice', async () => {
+      emptyResult();
+      const result = await runToolContract(queryDataset, {
+        ...BASE,
+        select: 'boro, count(*) as n',
+        search: 'pizza',
+        group: 'boro',
+        having: 'count(*) > 10',
+      });
+      const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+      const text = contentText(result);
+
+      expect(notice).toBe(
+        'No rows returned for dataset "43nn-pn8j" with search "pizza" and HAVING count(\\*) > 10. Test the filters separately, try broader search terms, or relax having.',
+      );
+      expect(notice).not.toContain('caseless_eq');
+      expect(notice).not.toContain('broaden where');
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it('where + search + having echoes all three and combines every applicable lever', async () => {
+      emptyResult();
+      const result = await runToolContract(queryDataset, {
+        ...BASE,
+        select: 'boro, count(*) as n',
+        where: "boro='MANHATTAN'",
+        search: 'pizza',
+        group: 'boro',
+        having: 'count(*) > 10',
+      });
+      const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+      const text = contentText(result);
+
+      expect(notice).toBe(
+        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'MANHATTAN\', search "pizza", and HAVING count(\\*) > 10. Test the filters separately, broaden where, try broader search terms, or relax having. If filtering a text column in where, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').',
+      );
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it.each([
+      ['no clauses', {}],
+      ['group only (no filter)', { select: 'boro, count(*) as n', group: 'boro' }],
+      ['whitespace-only filter clauses', { where: '   ', search: '\t\n', having: '  ' }],
+    ])('unfiltered (%s) omits filter-broadening and text-case advice', async (_label, clauses) => {
+      emptyResult();
+      const result = await runToolContract(queryDataset, { ...BASE, ...clauses });
+      const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+      const text = contentText(result);
+
+      expect(notice).toBe('No rows returned for dataset "43nn-pn8j".');
+      expect(notice).not.toContain('Check field names');
+      expect(notice).not.toContain('caseless_eq');
+      expect(notice).not.toContain('broaden');
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it('treats whitespace-only sibling clauses as absent when paired with an active filter', async () => {
+      emptyResult();
+      const result = await runToolContract(queryDataset, {
+        ...BASE,
+        where: '   ',
+        search: 'bicycle',
+        having: ' \n ',
+      });
+      const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
+
+      expect(notice).toBe(
+        'No rows returned for dataset "43nn-pn8j" with search "bicycle". Try broader or alternate search terms, or use where for a field-specific filter.',
+      );
+    });
+
+    it('falls through to clause-aware zero-row notice at offset > 0 when totalCount === 0', async () => {
+      emptyResult(0);
+      const result = await runToolContract(queryDataset, {
+        ...BASE,
+        search: 'nonexistentxyz',
+        offset: 10,
+      });
+      const sc = result.structuredContent as Record<string, unknown>;
+
+      expect(sc).not.toHaveProperty('total_count');
+      expect(sc.notice).toBe(
+        'No rows returned for dataset "43nn-pn8j" with search "nonexistentxyz". Try broader or alternate search terms, or use where for a field-specific filter.',
+      );
+    });
+
+    it.each([
+      [
+        'where',
+        {
+          where:
+            "boro='*bad*' _u_ [link](https://evil.test) `code` <b>x</b>\n# heading\n- item\n\n> quote",
+        },
+      ],
+      [
+        'search',
+        {
+          search:
+            '*bad* _u_ [link](https://evil.test) `code` <b>x</b>\n# heading\n- item\n\n> quote',
+        },
+      ],
+      [
+        'having',
+        { having: 'count(*) > 1 /* [link](https://evil.test) */\n# heading\n- item\n\n> quote' },
+      ],
+      [
+        'all three combined',
+        {
+          where: "boro='*a*'\n# h1",
+          search: '[x](https://evil.test)\n- b',
+          having: 'count(*) > 1\n> q',
+        },
+      ],
+    ])(
+      'escapes Markdown-hostile and multiline %s clauses so CommonMark parses the notice as one plain blockquote with count(*) intact',
+      async (_label, clauses) => {
+        emptyResult();
+        const result = await runToolContract(queryDataset, { ...BASE, ...clauses });
+        const trailerBlock = result.content.at(-1);
+        expect(trailerBlock?.type).toBe('text');
+        const trailer = (trailerBlock as { text: string }).text;
+
+        const tokens = markdownIt.parse(trailer, {});
+        // Exactly one blockquote wrapping one paragraph — no injected headings, lists, nested quotes, or rules.
+        expect(tokens.map((t) => t.type)).toEqual([
+          'blockquote_open',
+          'paragraph_open',
+          'inline',
+          'paragraph_close',
+          'blockquote_close',
+        ]);
+        const inlineChildren = tokens[2]?.children ?? [];
+        const activeSyntax = inlineChildren.filter(
+          (c) => c.type !== 'text' && c.type !== 'hardbreak' && c.type !== 'softbreak',
+        );
+        expect(activeSyntax).toEqual([]);
+        const renderedPlain = inlineChildren
+          .map((c) => (c.type === 'text' ? c.content : '\n'))
+          .join('');
+        if ('where' in clauses && clauses.where) {
+          expect(renderedPlain).toContain(`WHERE ${clauses.where}`);
+          expect(renderedPlain).toContain('select="col, count(*) as n"');
+          expect(renderedPlain).not.toContain('count(\\*)');
+        }
+        if ('search' in clauses && clauses.search) {
+          expect(renderedPlain).toContain(`search "${clauses.search}"`);
+        }
+        if ('having' in clauses && clauses.having) {
+          expect(renderedPlain).toContain(`HAVING ${clauses.having}`);
+        }
+      },
+    );
   });
 
   it('strips Socrata system columns from the canvas projection but keeps them in inline rows', async () => {
@@ -565,7 +865,7 @@ describe('queryDataset', () => {
       expect(err.data).toMatchObject({
         status: 403,
         recovery: {
-          hint: '9hpx-asd8 is a story built on e52k-ymww; query that dataset_id on data.ny.gov.',
+          hint: '9hpx-asd8 is a story built on e52k-ymww; query that dataset_id on data.ny.gov, or call socrata_get_dataset with domain "data.ny.gov" and dataset_id "9hpx-asd8" for its portal page URL.',
         },
       });
       expect(err.literals).toBeUndefined();
@@ -664,6 +964,7 @@ describe('queryDataset', () => {
         domain: 'data.seattle.gov',
         ...(totalCount != null ? { totalCount } : {}),
         assembledQuery: `$limit=${limit}`,
+        fieldTypes: new Map([['id', 'number']]),
       });
       mockFetchStagingRows.mockResolvedValue(
         Array.from({ length: 40 }, (_, i) => ({ id: String(i) })),
@@ -682,10 +983,11 @@ describe('queryDataset', () => {
 
       expect(result.table_name).toBe('tazs_3rd5_rows');
       expect(result.canvas_id).toBe('canvas1234');
+      expect(result.canvas_offset).toBe(0);
       const enrichment = getEnrichment(ctx);
       expect(enrichment).toMatchObject({ truncated: true, shown: 5, cap: 5 });
       expect(enrichment.notice).toBe(
-        'Rows filled the limit — more rows may match (exact count in total_count). Staged 40 rows as table "tazs_3rd5_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy stops at 50,000 rows; page with offset for rows beyond it.',
+        `Rows filled the limit — more rows may match (exact count in total_count). Staged 40 rows as table "tazs_3rd5_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy stops at 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`,
       );
       expect(String(enrichment.notice)).not.toContain('CANVAS_PROVIDER_TYPE');
     });
@@ -734,10 +1036,11 @@ describe('queryDataset', () => {
 
       expect(result.table_name).toBeUndefined();
       expect(result.canvas_id).toBeUndefined();
+      expect(result.canvas_offset).toBeUndefined();
       const enrichment = getEnrichment(ctx);
       expect(enrichment).toMatchObject({ truncated: true, shown: 5, cap: 5 });
       expect(enrichment.notice).toBe(
-        'Rows filled the limit — more rows may match (exact count in total_count). Page with offset or raise limit (max 5000).',
+        `Rows filled the limit — more rows may match (exact count in total_count). Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
       );
       expect(String(enrichment.notice)).not.toMatch(/socrata_dataframe_|CANVAS_PROVIDER_TYPE/);
     });
@@ -754,8 +1057,9 @@ describe('queryDataset', () => {
 
       expect(result.table_name).toBeUndefined();
       expect(result.canvas_id).toBeUndefined();
+      expect(result.canvas_offset).toBeUndefined();
       expect(getEnrichment(ctx).notice).toBe(
-        'Rows filled the limit — more rows may match. The matching rows were not staged on the canvas. Page with offset or raise limit (max 5000).',
+        `Rows filled the limit — more rows may match. The matching rows were not staged on the canvas. Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
       );
     });
 
@@ -782,9 +1086,10 @@ describe('queryDataset', () => {
       expect(registerTable).not.toHaveBeenCalled();
       expect(result.rows).toHaveLength(5);
       expect(result.canvas_id).toBeUndefined();
+      expect(result.canvas_offset).toBeUndefined();
       expect(result.table_name).toBeUndefined();
       expect(getEnrichment(ctx).notice).toBe(
-        "Rows filled the limit — more rows may match (exact count in total_count). The matching rows were not staged on the canvas within the call's 50-second time limit; a narrower where, or no order, stages faster. Page with offset or raise limit (max 5000).",
+        `Rows filled the limit — more rows may match (exact count in total_count). The matching rows were not staged on the canvas within the call's 50-second time limit; a narrower where, or no order, stages faster. Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
       );
     });
 
@@ -813,8 +1118,9 @@ describe('queryDataset', () => {
       );
 
       expect(result.canvas_id).toBeUndefined();
+      expect(result.canvas_offset).toBeUndefined();
       expect(getEnrichment(ctx).notice).toBe(
-        `Rows filled the limit — more rows may match. The matching rows were not staged on the canvas (${label}). Page with offset or raise limit (max 5000).`,
+        `Rows filled the limit — more rows may match. The matching rows were not staged on the canvas (${label}). Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
       );
     });
 
@@ -855,34 +1161,57 @@ describe('queryDataset', () => {
       expect(getEnrichment(ctx).truncated).toBeUndefined();
     });
 
-    it('format names table_name and both dataframe tools on the canvas line', () => {
-      const blocks = queryDataset.format!({
-        rows: [{ id: '1' }],
-        row_count: 1,
-        assembled_query: '$limit=1',
-        domain: 'data.seattle.gov',
-        dataset_id: 'tazs-3rd5',
-        canvas_id: 'canvas1234',
-        canvas_row_count: 40,
-        table_name: 'tazs_3rd5_rows',
-      });
-      const text = (blocks[0] as { text?: string }).text ?? '';
-      const canvasLine = text.split('\n').find((l) => l.startsWith('**Canvas ID:**')) ?? '';
+    it('format names table_name, canvas_offset, and both dataframe tools on the canvas line', () => {
+      const zeroLine =
+        formatText({
+          rows: [{ id: '1' }],
+          row_count: 1,
+          assembled_query: '$limit=1',
+          domain: 'data.seattle.gov',
+          dataset_id: 'tazs-3rd5',
+          canvas_id: 'canvas1234',
+          canvas_row_count: 40,
+          canvas_offset: 0,
+          table_name: 'tazs_3rd5_rows',
+        })
+          .split('\n')
+          .find((l) => l.startsWith('**Canvas ID:**')) ?? '';
 
-      expect(canvasLine).toContain('canvas1234');
-      expect(canvasLine).toContain('`tazs_3rd5_rows`');
-      expect(canvasLine).toContain('40 rows');
-      expect(canvasLine).toContain('socrata_dataframe_describe');
-      expect(canvasLine).toContain('socrata_dataframe_query');
+      expect(zeroLine).toContain('canvas1234');
+      expect(zeroLine).toContain('`tazs_3rd5_rows`');
+      expect(zeroLine).toContain('40 rows');
+      expect(zeroLine).toContain('from offset 0;');
+      expect(zeroLine).toContain('socrata_dataframe_describe');
+      expect(zeroLine).toContain('socrata_dataframe_query');
+      expect(zeroLine).toContain('using one unique order');
+      expect(zeroLine).not.toContain('earlier rows excluded');
+
+      const posLine =
+        formatText({
+          rows: [{ id: '1' }],
+          row_count: 1,
+          assembled_query: '$limit=1 $offset=1000',
+          domain: 'data.seattle.gov',
+          dataset_id: 'tazs-3rd5',
+          canvas_id: 'canvas1234',
+          canvas_row_count: 40,
+          canvas_offset: 1000,
+          table_name: 'tazs_3rd5_rows',
+        })
+          .split('\n')
+          .find((l) => l.startsWith('**Canvas ID:**')) ?? '';
+
+      expect(posLine).toContain('from offset 1000;');
+      expect(posLine).toContain('earlier rows excluded');
+      expect(posLine).toContain('rerun with offset 0 to stage from the start');
+      expect(posLine).toContain('using one unique order');
     });
 
     it('tells callers in the description and the limit describe that a small limit still stages the copy', () => {
       expect(queryDataset.description).toContain(
-        'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.',
+        'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.',
       );
-      expect(queryDataset.input.shape.limit.description).toContain(
-        'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows are staged on it whatever the limit — pass a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.',
-      );
+      expect(queryDataset.input.shape.limit.description).toContain(LIMIT_SPILL_DESC);
       expect(queryDataset.output.shape.table_name.description).toContain('socrata_dataframe_query');
     });
 
@@ -1038,7 +1367,11 @@ const CHICAGO = { domain: 'data.cityofchicago.org', dataset_id: 'ijzp-q8t2' };
 /** The error envelope of a contract result that failed. */
 function errorOf(result: Awaited<ReturnType<typeof runToolContract>>) {
   expect(result.isError).toBe(true);
-  return (result.structuredContent as { error: { code: number; message: string } }).error;
+  return (
+    result.structuredContent as {
+      error: { code: number; message: string; data: Record<string, unknown> };
+    }
+  ).error;
 }
 
 describe('a limit above the 5,000-row per-call cap (#55)', () => {
@@ -1050,6 +1383,7 @@ describe('a limit above the 5,000-row per-call cap (#55)', () => {
       domain: 'data.cityofchicago.org',
       ...(totalCount != null ? { totalCount } : {}),
       assembledQuery: `$limit=${served}`,
+      fieldTypes: new Map([['id', 'number']]),
     });
   }
 
@@ -1068,8 +1402,7 @@ describe('a limit above the 5,000-row per-call cap (#55)', () => {
       expect.objectContaining({ limit: 5000, offset: 0 }),
       expect.anything(),
     );
-    const notice =
-      'The requested limit 8000 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 5000.';
+    const notice = `The requested limit 8000 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 5000. ${UNIQUE_ORDER_PAGING}`;
     const sc = result.structuredContent as Record<string, unknown>;
     expect(sc.rows).toHaveLength(5000);
     expect(sc).toMatchObject({
@@ -1092,7 +1425,7 @@ describe('a limit above the 5,000-row per-call cap (#55)', () => {
     });
 
     expect((result.structuredContent as Record<string, unknown>).notice).toBe(
-      'The requested limit 50000 was served as 5000: the per-call cap is 5000, and more rows may match. Continue with offset 25000.',
+      `The requested limit 50000 was served as 5000: the per-call cap is 5000, and more rows may match. Continue with offset 25000. ${UNIQUE_ORDER_PAGING}`,
     );
   });
 
@@ -1115,10 +1448,11 @@ describe('a limit above the 5,000-row per-call cap (#55)', () => {
     expect(sc).toMatchObject({
       canvas_id: 'canvas1234',
       canvas_row_count: 12,
+      canvas_offset: 0,
       table_name: 'ijzp_q8t2_rows',
     });
     expect(sc.notice).toBe(
-      'The requested limit 8000 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 5000. Staged 12 rows as table "ijzp_q8t2_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy stops at 50,000 rows; page with offset for rows beyond it.',
+      `The requested limit 8000 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 5000. Staged 12 rows as table "ijzp_q8t2_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy stops at 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`,
     );
   });
 
@@ -1139,7 +1473,7 @@ describe('a limit above the 5,000-row per-call cap (#55)', () => {
       expect(result.isError).toBeFalsy();
       const sc = result.structuredContent as Record<string, unknown>;
       expect(sc.rows).toHaveLength(served);
-      for (const key of ['notice', 'truncated', 'canvas_id']) {
+      for (const key of ['notice', 'truncated', 'canvas_id', 'canvas_offset']) {
         expect(sc).not.toHaveProperty(key);
       }
       expect(registerTable).not.toHaveBeenCalled();
@@ -1152,25 +1486,24 @@ describe('a limit above the 5,000-row per-call cap (#55)', () => {
     const result = await runToolContract(queryDataset, { ...CHICAGO, limit: 5000 });
 
     expect((result.structuredContent as Record<string, unknown>).notice).toBe(
-      'Rows filled the limit — more rows may match (exact count in total_count). Page with offset.',
+      `Rows filled the limit — more rows may match (exact count in total_count). Page with offset. ${UNIQUE_ORDER_PAGING}`,
     );
   });
 
-  it('keeps the raise-limit advice byte-identical below the cap', async () => {
+  it('keeps the raise-limit advice below the cap', async () => {
     servedPage(4999, 238_183);
 
     const result = await runToolContract(queryDataset, { ...CHICAGO, limit: 4999 });
 
     expect((result.structuredContent as Record<string, unknown>).notice).toBe(
-      'Rows filled the limit — more rows may match (exact count in total_count). Page with offset or raise limit (max 5000).',
+      `Rows filled the limit — more rows may match (exact count in total_count). Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
     );
   });
 
   it('with the switch on, advertises the 50,000 ceiling and the 5,000-row cut', () => {
     expect(limitSchema(queryDataset)).toMatchObject({
       maximum: 50_000,
-      description:
-        'Max rows to return (1–50,000). One call returns at most 5,000 rows: a larger limit is served as 5,000, with a notice naming the offset that continues when more rows match. Default 100. Use with offset for pagination. When the server has a canvas and more rows match past a full page, up to 50,000 matching rows are staged on it whatever the limit — pass a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.',
+      description: `Max rows to return (1–50,000). One call returns at most 5,000 rows: a larger limit is served as 5,000, with a notice naming the offset that continues when more rows match. Default 100. ${LIMIT_PAGING_DESC} ${LIMIT_SPILL_DESC}`,
     });
   });
 
@@ -1179,8 +1512,7 @@ describe('a limit above the 5,000-row per-call cap (#55)', () => {
 
     expect(limitSchema(queryDataset)).toMatchObject({
       maximum: 5000,
-      description:
-        'Max rows to return (1–5000). Default 100. Use with offset for pagination. When the server has a canvas and more rows match past a full page, up to 50,000 matching rows are staged on it whatever the limit — pass a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.',
+      description: `Max rows to return (1–5000). Default 100. ${LIMIT_PAGING_DESC} ${LIMIT_SPILL_DESC}`,
     });
     const error = errorOf(await runToolContract(queryDataset, { ...CHICAGO, limit: 8000 }));
     expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
@@ -1197,6 +1529,7 @@ describe('table_name names the staged table (#58)', () => {
       domain: 'data.cityofchicago.org',
       totalCount: 441,
       assembledQuery: "$where=primary_type='HOMICIDE' AND year=2025 $limit=1",
+      fieldTypes: new Map([['id', 'number']]),
     });
     mockFetchStagingRows.mockResolvedValue(
       Array.from({ length: 441 }, (_, i) => ({ id: String(i) })),
@@ -1284,7 +1617,7 @@ describe('table_name names the staged table (#58)', () => {
     },
   );
 
-  it.each(['select', 'Order'])(
+  it.each(['select', 'SELECT', 'Order'])(
     'rejects %s, a SQL keyword the canvas refuses as a table name, before any upstream request',
     async (name) => {
       largeMatch();
@@ -1323,8 +1656,7 @@ describe('table_name names the staged table (#58)', () => {
       tableName: 'ijzp_q8t2_rows',
       signal: expect.any(AbortSignal),
     });
-    const notice =
-      'Rows filled the limit — more rows may match (exact count in total_count). Staged 441 rows as table "ijzp_q8t2_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Replaced table "ijzp_q8t2_rows" (previously 353 rows). The staged copy stops at 50,000 rows; page with offset for rows beyond it.';
+    const notice = `Rows filled the limit — more rows may match (exact count in total_count). Staged 441 rows as table "ijzp_q8t2_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Replaced table "ijzp_q8t2_rows" (previously 353 rows). The staged copy stops at 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`;
     expect((result.structuredContent as Record<string, unknown>).notice).toBe(notice);
     expect(contentText(result)).toContain(`> ${notice}`);
   });
@@ -1409,7 +1741,7 @@ describe('table_name names the staged table (#58)', () => {
       'beside the paging guidance when more rows match',
       largeMatch,
       1,
-      'Rows filled the limit — more rows may match (exact count in total_count). Nothing was staged as table "h2026": this server has no DataCanvas. Page with offset or raise limit (max 5000).',
+      `Rows filled the limit — more rows may match (exact count in total_count). Nothing was staged as table "h2026": this server has no DataCanvas. Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
     ],
   ])(
     'says a named table was not staged on a server without a canvas, %s',
@@ -1426,6 +1758,136 @@ describe('table_name names the staged table (#58)', () => {
       expect((result.structuredContent as Record<string, unknown>).notice).toBe(notice);
     },
   );
+
+  describe('blank optional fields and table_name under mcp-ts-core blank_as_absent (#86)', () => {
+    it.each([
+      ['mixed-case', 'My_Table', 'my_table'],
+      ['leading underscore with digit', '_a1', '_a1'],
+      ['63 characters', 'A'.repeat(63), 'a'.repeat(63)],
+      ['surrounding whitespace repaired by padded_string', ' H2025 ', 'h2025'],
+    ])(
+      'normalizes a valid %s table_name (%s → %s) and stages under it on both surfaces',
+      async (_label, rawName, expectedName) => {
+        largeMatch();
+        const { registerTable } = wireCanvas(true);
+
+        const result = await runToolContract(queryDataset, {
+          ...CHICAGO,
+          limit: 1,
+          table_name: rawName,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(registerTable.mock.calls[0]?.[0]).toBe(expectedName);
+        expect(result.structuredContent).toMatchObject({ table_name: expectedName });
+        expect(contentText(result)).toContain(`staged as table \`${expectedName}\``);
+      },
+    );
+
+    it('lets direct input.safeParse reject blank table_name so blank_as_absent owns wire handling', () => {
+      expect(queryDataset.input.safeParse({ ...CHICAGO, table_name: '' }).success).toBe(false);
+    });
+
+    it('treats blank canvas_id as omitted under default blank_as_absent on both surfaces', async () => {
+      largeMatch();
+      const { registerTable } = wireCanvas(true);
+
+      const result = await runToolContract(queryDataset, {
+        ...CHICAGO,
+        limit: 1,
+        canvas_id: '',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockQueryDataset).toHaveBeenCalledTimes(1);
+      expect(registerTable).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent).toMatchObject({
+        canvas_id: 'canvas1234',
+        table_name: 'ijzp_q8t2_rows',
+      });
+      const text = contentText(result);
+      expect(text).toContain('canvas1234');
+      expect(text).toContain('ijzp_q8t2_rows');
+    });
+
+    it('accepts combined blank canvas_id, table_name, and where under default blank_as_absent', async () => {
+      largeMatch();
+      const { registerTable } = wireCanvas(true);
+
+      const result = await runToolContract(queryDataset, {
+        ...CHICAGO,
+        limit: 1,
+        canvas_id: '',
+        table_name: '',
+        where: '',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockQueryDataset).toHaveBeenCalledTimes(1);
+      expect(registerTable.mock.calls[0]?.[0]).toBe('ijzp_q8t2_rows');
+      expect(result.structuredContent).toMatchObject({
+        canvas_id: 'canvas1234',
+        table_name: 'ijzp_q8t2_rows',
+      });
+      const text = contentText(result);
+      expect(text).toContain('canvas1234');
+      expect(text).toContain('ijzp_q8t2_rows');
+    });
+
+    it.each([
+      ['canvas_id', { canvas_id: '' }],
+      ['table_name', { table_name: '' }],
+    ])('rejects blank %s with -32602 when blankAsUnset is false', async (field, extra) => {
+      largeMatch();
+
+      const result = await runToolContract(
+        queryDataset,
+        { ...CHICAGO, ...extra },
+        { input: { blankAsUnset: false } },
+      );
+
+      const error = errorOf(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data).toMatchObject({ reason: 'invalid_arguments' });
+      expect(error.message).toContain(field);
+      expect(contentText(result)).toContain('invalid_arguments');
+      expect(mockQueryDataset).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['whitespace canvas_id', { ...CHICAGO, canvas_id: '   ' }],
+      ['malformed canvas_id', { ...CHICAGO, canvas_id: 'bad' }],
+      ['whitespace table_name', { ...CHICAGO, table_name: '   ' }],
+      ['blank required dataset_id', { domain: CHICAGO.domain, dataset_id: '' }],
+      ['whitespace required dataset_id', { domain: CHICAGO.domain, dataset_id: '   ' }],
+    ])('rejects %s with -32602 before any upstream request', async (_label, args) => {
+      largeMatch();
+
+      const result = await runToolContract(queryDataset, args);
+
+      const error = errorOf(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data).toMatchObject({ reason: 'invalid_arguments' });
+      expect(contentText(result)).toContain('invalid_arguments');
+      expect(mockQueryDataset).not.toHaveBeenCalled();
+    });
+
+    it('retains pattern constraints on canvas_id and table_name in tools/list JSON Schema', () => {
+      const properties = z.toJSONSchema(queryDataset.input, { io: 'input' }).properties as Record<
+        string,
+        { type?: string; pattern?: string }
+      >;
+
+      expect(properties.canvas_id).toMatchObject({
+        type: 'string',
+        pattern: '^[A-Za-z0-9_-]{10}$',
+      });
+      expect(properties.table_name).toMatchObject({
+        type: 'string',
+        pattern: '^[A-Za-z_][A-Za-z0-9_]{0,62}$',
+      });
+    });
+  });
 });
 
 describe('format() table columns are the union of every row’s keys (#49)', () => {
@@ -1555,5 +2017,213 @@ describe('the **Query:** echo reads back as the assembled query (#60)', () => {
 
     expect((result.structuredContent as Record<string, unknown>).assembled_query).toBe(assembled);
     expect(readCodeEcho(contentText(result), 'Query')).toBe(assembled);
+  });
+});
+
+describe('canvas_renamed_columns formatting, parity, and #80/#83 spill behavior', () => {
+  const baseOutput = {
+    rows: [{ id: '1' }],
+    row_count: 1,
+    assembled_query: '$limit=1',
+    domain: 'data.cdc.gov',
+    dataset_id: 'bbhn-4mdn',
+    canvas_id: 'canvas1234',
+    canvas_row_count: 10,
+    canvas_offset: 0,
+    table_name: 'bbhn_4mdn_rows',
+  };
+
+  it('renders canvas_renamed_columns in format() with safe CommonMark escaping for Markdown-hostile field names', () => {
+    const markdownIt = new MarkdownIt();
+    const renamed = [
+      { field_name: 'group', canvas_name: 'group_' },
+      { field_name: ':id', canvas_name: '_id' },
+      { field_name: '*bold*', canvas_name: '_bold_' },
+      { field_name: 'a`b', canvas_name: 'a_b' },
+      { field_name: '', canvas_name: 'col' },
+      { field_name: 'two\nlines', canvas_name: 'two_lines' },
+    ];
+    const parsed = queryDataset.output.parse({ ...baseOutput, canvas_renamed_columns: renamed });
+    const text = formatText(parsed);
+
+    const line = text.split('\n').find((l) => l.startsWith('**Renamed canvas columns:**')) ?? '';
+    expect(line).toContain('`group` → `group_`');
+    expect(line).toContain('`:id` → `_id`');
+    expect(line).toContain('`*bold*` → `_bold_`');
+    expect(line).toContain('``a`b`` → `a_b`');
+    expect(line).toContain('"" → `col`');
+    expect(line).toContain('two&#10;lines → `two_lines`');
+    // Line stays on one line — no unescaped newline breakout.
+    const html = markdownIt.render(line);
+    expect(html).not.toContain('<em>bold</em>');
+    expect(html).toContain('<code>a`b</code>');
+  });
+
+  it('omits Renamed canvas columns line when canvas_renamed_columns is absent', () => {
+    const text = formatText(baseOutput);
+    expect(text).not.toContain('**Renamed canvas columns:**');
+  });
+
+  it('skips fetchViewsFieldTypes on header-bearing spills and projected/grouped headerless spills (#80)', async () => {
+    const registerTable = vi
+      .fn()
+      .mockResolvedValue({ tableName: 'fdpt_nzk4_rows', rowCount: 3, columns: [] });
+    setCanvas({
+      acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas1234', isNew: true, registerTable }),
+    } as unknown as DataCanvas);
+    mockFetchStagingRows.mockResolvedValue([
+      { id: '1', val: '10' },
+      { id: '2', val: '20' },
+      { id: '3', val: '30' },
+    ]);
+
+    // 1. Header-bearing spill -> 0 views calls.
+    mockQueryDataset.mockResolvedValue({
+      rows: [{ id: '1', val: '10' }],
+      rowCount: 1,
+      domain: 'data.cityofnewyork.us',
+      assembledQuery: '$limit=1',
+      fieldTypes: new Map([
+        ['id', 'number'],
+        ['val', 'number'],
+      ]),
+    });
+    await runToolContract(queryDataset, {
+      domain: 'data.cityofnewyork.us',
+      dataset_id: 'fdpt-nzk4',
+      limit: 1,
+    });
+    expect(mockFetchViewsFieldTypes).not.toHaveBeenCalled();
+
+    // 2. Headerless projection -> 0 views calls + TRY_CAST disclosure.
+    mockQueryDataset.mockResolvedValue({
+      rows: [{ id: '1', val: '10' }],
+      rowCount: 1,
+      domain: 'data.cityofnewyork.us',
+      assembledQuery: "$select=*, 'text' as x $limit=1",
+    });
+    const projected = await runToolContract(queryDataset, {
+      domain: 'data.cityofnewyork.us',
+      dataset_id: 'fdpt-nzk4',
+      select: "*, 'text' as x",
+      limit: 1,
+    });
+    expect(mockFetchViewsFieldTypes).not.toHaveBeenCalled();
+    expect(String((projected.structuredContent as Record<string, unknown>).notice)).toContain(
+      'TRY_CAST(col AS DOUBLE)',
+    );
+    expect(contentText(projected)).toContain('TRY_CAST(col AS DOUBLE)');
+
+    // 3. Headerless unprojected spill -> 1 views call; resolved types suppress TRY_CAST warning.
+    mockFetchViewsFieldTypes.mockResolvedValueOnce(
+      new Map([
+        ['id', 'number'],
+        ['val', 'number'],
+      ]),
+    );
+    const unprojected = await runToolContract(queryDataset, {
+      domain: 'data.cityofnewyork.us',
+      dataset_id: 'fdpt-nzk4',
+      limit: 1,
+    });
+    expect(mockFetchViewsFieldTypes).toHaveBeenCalledTimes(1);
+    expect(String((unprojected.structuredContent as Record<string, unknown>).notice)).not.toContain(
+      'TRY_CAST',
+    );
+  });
+
+  it('propagates caller abort during fetchViewsFieldTypes instead of returning the inline page (#80)', async () => {
+    const controller = new AbortController();
+    const cancellation = new DOMException('Cancelled during views lookup', 'AbortError');
+    mockQueryDataset.mockResolvedValue({
+      rows: [{ id: '1' }],
+      rowCount: 1,
+      domain: 'data.cityofnewyork.us',
+      assembledQuery: '$limit=1',
+    });
+    mockFetchStagingRows.mockResolvedValue([{ id: '1' }, { id: '2' }]);
+    mockFetchViewsFieldTypes.mockImplementation(() => {
+      controller.abort(cancellation);
+      return Promise.reject(cancellation);
+    });
+    setCanvas({
+      acquire: vi.fn(),
+    } as unknown as DataCanvas);
+
+    await expect(
+      queryDataset.handler(
+        queryDataset.input.parse({
+          domain: 'data.cityofnewyork.us',
+          dataset_id: 'fdpt-nzk4',
+          limit: 1,
+        }),
+        createMockContext({ errors: queryDataset.errors, signal: controller.signal }),
+      ),
+    ).rejects.toBe(cancellation);
+  });
+
+  it('summarizes >5 renamed columns in notice while listing all of them in canvas_renamed_columns and format() (#83)', async () => {
+    const staged = [
+      { select: 'a', from: 'b', where: 'c', group: 'd', order: 'e', limit: 'f' },
+      { select: 'a2', from: 'b2', where: 'c2', group: 'd2', order: 'e2', limit: 'f2' },
+    ];
+    mockQueryDataset.mockResolvedValue({
+      rows: [staged[0]],
+      rowCount: 1,
+      domain: 'data.cdc.gov',
+      assembledQuery: '$limit=1',
+      fieldTypes: new Map(Object.keys(staged[0]!).map((k) => [k, 'text'])),
+    });
+    mockFetchStagingRows.mockResolvedValue(staged);
+    const registerTable = vi
+      .fn()
+      .mockResolvedValue({ tableName: 'bbhn_4mdn_rows', rowCount: 2, columns: [] });
+    setCanvas({
+      acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas1234', isNew: true, registerTable }),
+    } as unknown as DataCanvas);
+
+    const result = await runToolContract(queryDataset, {
+      domain: 'data.cdc.gov',
+      dataset_id: 'bbhn-4mdn',
+      limit: 1,
+    });
+
+    const sc = result.structuredContent as Record<string, unknown>;
+    expect(sc.canvas_renamed_columns).toHaveLength(6);
+    expect(String(sc.notice)).toContain('6 columns were renamed for canvas SQL');
+    expect(String(sc.notice)).toContain('and 1 more; see canvas_renamed_columns');
+    const text = contentText(result);
+    for (const kw of ['select', 'from', 'where', 'group', 'order', 'limit']) {
+      expect(text).toContain(`\`${kw}\` → \`${kw}_\``);
+    }
+  });
+
+  it('quotes a whitespace-only renamed field name in the notice instead of emitting a blank span', async () => {
+    mockQueryDataset.mockResolvedValue({
+      rows: [{ '   ': 'v1' }],
+      rowCount: 1,
+      totalCount: 2,
+      domain: 'data.cdc.gov',
+      assembledQuery: '$limit=1',
+      fieldTypes: new Map([['   ', 'text']]),
+    });
+    mockFetchStagingRows.mockResolvedValue([{ '   ': 'v1' }, { '   ': 'v2' }]);
+    const registerTable = vi
+      .fn()
+      .mockResolvedValue({ tableName: 'bbhn_4mdn_rows', rowCount: 2, columns: [] });
+    setCanvas({
+      acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas1234', isNew: true, registerTable }),
+    } as unknown as DataCanvas);
+
+    const result = await runToolContract(queryDataset, {
+      domain: 'data.cdc.gov',
+      dataset_id: 'bbhn-4mdn',
+      limit: 1,
+    });
+
+    const sc = result.structuredContent as Record<string, unknown>;
+    expect(sc.canvas_renamed_columns).toEqual([{ field_name: '   ', canvas_name: 'col' }]);
+    expect(String(sc.notice)).toContain('`"   "` → `col`');
+    expect(String(sc.notice)).not.toContain('( → `col`');
   });
 });
