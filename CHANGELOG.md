@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-12-29
+
+Search portals by place, check dataset provenance and request up to 300,000 rows for a canvas extract.
+
 ## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-28 · ⚠️ Breaking
 
 European Discovery catalog fallback, 61 live portals, asset URLs and view queries, DataCanvas column renaming and canvas_offset, headerless type fallback, and tighter DuckDB SQL gating.
