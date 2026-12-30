@@ -18,8 +18,8 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { portalsResource } from '@/mcp-server/resources/definitions/portals.resource.js';
 import { listPortals } from '@/mcp-server/tools/definitions/list-portals.tool.js';
+import { KNOWN_PORTAL_COUNT } from '@/services/socrata/known-portals.js';
 import {
-  KNOWN_PORTAL_COUNT,
   normalizeDomain,
   resetPortalCountCache,
   SocrataService,
@@ -865,6 +865,14 @@ describe('SocrataService.queryDataset SODA field types (#25)', () => {
       ]),
     );
   });
+
+  it.each(['["id","id","year","missing"]', '["id","a","b","c"]'])(
+    'retains header width without types or dense rows (%s)',
+    async (fields) => {
+      fetchSpy.mockResolvedValue(jsonResponse(rows, 200, 'OK', { 'X-SODA2-Fields': fields }));
+      expect((await query()).fieldCount).toBe(4);
+    },
+  );
 
   it('leaves fieldTypes unset when X-SODA2-Types is missing', async () => {
     fetchSpy.mockResolvedValue(
@@ -1872,6 +1880,96 @@ describe('SocrataService.getDataset views metadata', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
+  });
+
+  it('preserves each attachment and prefers asset IDs over legacy blobs', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 'aaaa-1111',
+        metadata: {
+          attachments: [
+            null,
+            { assetId: '  abc/1  ', blobId: 'old', name: ' A ', filename: 'unused' },
+            { assetId: ' ', blobId: ' x?y ', name: ' ', filename: 'C:\\path\\B' },
+            { assetId: 'abc/1', name: 42 },
+            { assetId: 123, blobId: 'legacy' },
+            { assetId: 'invalid\ud800' },
+            { assetId: '..' },
+          ],
+        },
+      }),
+    );
+    const result = await svc.getDataset('data.nj.gov', 'bbbb-2222', createMockContext());
+    expect(result.attachments).toEqual([
+      { url: 'https://data.nj.gov/api/views/aaaa-1111/files/abc%2F1', name: ' A ' },
+      { url: 'https://data.nj.gov/api/assets/x%3Fy', name: 'C:\\path\\B' },
+      { url: 'https://data.nj.gov/api/views/aaaa-1111/files/abc%2F1' },
+      { url: 'https://data.nj.gov/api/assets/legacy' },
+    ]);
+    expect(result).not.toHaveProperty('file');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { attachments: null },
+    { attachments: [] },
+    { attachments: { assetId: 'x' } },
+    { attachments: [null, false, [], {}, { assetId: ' ', blobId: 42 }] },
+  ])('omits unusable attachments in %j', async (metadata) => {
+    fetchSpy.mockResolvedValueOnce(Response.json({ id: 'aaaa-1111', metadata }));
+    const meta = await svc.getDataset('data.nj.gov', 'aaaa-1111', createMockContext());
+    expect(meta).not.toHaveProperty('attachments');
+  });
+
+  it.each([
+    [' Restaurant Citations ', undefined, { fieldName: 'name' }, 'Restaurant Citations', undefined],
+    [' rOw ', 17, { id: 17, fieldName: 'job_s1_no' }, undefined, 'job_s1_no'],
+    [
+      'Traffic Crash',
+      17,
+      { id: 17, fieldName: 'crash_record_id' },
+      'Traffic Crash',
+      'crash_record_id',
+    ],
+    ['', 17, { id: 18, fieldName: 'other' }, undefined, undefined],
+    [false, 17, { id: 17, name: 'Label' }, undefined, undefined],
+    [null, 17, { id: 17, fieldName: ' ', dataTypeName: 'point' }, undefined, undefined],
+    [' ', 17, { id: 17, fieldName: ':@computed_region_id' }, undefined, undefined],
+    ['Row', null, { id: null, fieldName: 'id' }, undefined, undefined],
+    ['Row', false, { id: false, fieldName: 'id' }, undefined, undefined],
+  ] as const)(
+    'resolves label %j and column ID %j against %j',
+    async (rowLabel, rowIdentifierColumnId, column, label, key) => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          id: 'aaaa-1111',
+          metadata: { rowLabel },
+          rowIdentifierColumnId,
+          columns: [column],
+        }),
+      );
+      const meta = await svc.getDataset('data.nj.gov', 'aaaa-1111', createMockContext());
+      if (label) expect(meta.rowLabel).toBe(label);
+      else expect(meta).not.toHaveProperty('rowLabel');
+      if (key) expect(meta.rowIdentifier).toBe(key);
+      else expect(meta).not.toHaveProperty('rowIdentifier');
+    },
+  );
+
+  it('skips malformed column entries without losing a later declared key or counts', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 'aaaa-1111',
+        rowIdentifierColumnId: 17,
+        columns: [null, 42, { id: 17, fieldName: 'id', cachedContents: { count: 22 } }],
+      }),
+    );
+    const meta = await svc.getDataset('data.nj.gov', 'aaaa-1111', createMockContext());
+    expect(meta).toMatchObject({
+      rowIdentifier: 'id',
+      rowCount: 22,
+      columns: [{ fieldName: 'id' }],
+    });
   });
 
   it('keeps exact portal labels while skipping malformed groups and fields', async () => {
@@ -4106,7 +4204,7 @@ describe('SocrataService.findDatasets description truncation (#87) and permalink
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('flags descriptionMayBeTruncated only when raw Discovery description.length === 4000 (#87)', async () => {
+  it('flags only raw 3999 and 4000 character descriptions (#87, #93)', async () => {
     const midTagSuffix = '<u><a href="htt';
     const exact4000MidTag = `${'a'.repeat(4000 - midTagSuffix.length)}${midTagSuffix}`;
     const exact4000TrailingSpace = `${'b'.repeat(3999)} `;
@@ -4158,8 +4256,9 @@ describe('SocrataService.findDatasets description truncation (#87) and permalink
               metadata: { domain: 'data.sf.gov' },
               classification: {},
             },
+            { resource: { id: 'ffff-3998', description: 'a'.repeat(3998) } },
           ],
-          resultSetSize: 7,
+          resultSetSize: 8,
         },
         200,
         'OK',
@@ -4171,13 +4270,16 @@ describe('SocrataService.findDatasets description truncation (#87) and permalink
     expect(results.map((r) => [r.datasetId, r.descriptionMayBeTruncated])).toEqual([
       ['i98e-djp9', true],
       ['vbim-akqf', true],
-      ['aaaa-3999', undefined],
+      ['aaaa-3999', true],
       ['bbbb-4001', undefined],
       ['cccc-0000', undefined],
       ['dddd-0000', undefined],
       ['eeee-0000', undefined],
+      ['ffff-3998', undefined],
     ]);
-    expect(results[2]).not.toHaveProperty('descriptionMayBeTruncated');
+    expect(results[1]?.description).toBe(exact4000TrailingSpace);
+    expect(results[2]?.description).toBe(len3999);
+    expect(results[7]).not.toHaveProperty('descriptionMayBeTruncated');
     expect(results[3]).not.toHaveProperty('descriptionMayBeTruncated');
     expect(results[4]).not.toHaveProperty('descriptionMayBeTruncated');
     expect(results[5]).not.toHaveProperty('descriptionMayBeTruncated');
@@ -4269,6 +4371,9 @@ describe('SocrataService.findDatasets Discovery request params (#54, #55)', () =
   }
 
   it('sends one categories param per category, which Discovery ORs (#54)', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({ results: [{ resource: { id: 'abcd-1234' } }], resultSetSize: 514 }),
+    );
     // Live 2026-10-30, NYC: Public Safety 141 + Transportation 373 → 514 as
     // repeated params; the comma-joined form reads as one category name → 0.
     await svc.findDatasets(
@@ -5114,6 +5219,124 @@ describe('SocrataService per-call deadline (#59)', () => {
 
   type Ctx = ReturnType<typeof createMockContext>;
 
+  const page = { domain: 'data.cityofnewyork.us', datasetId: 'erm2-nwe9', limit: 2 };
+  const limits = () =>
+    fetchSpy.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('$limit'));
+
+  it('keeps an ordered peek at its served limit even if downloading its body takes 20 s', async () => {
+    const response = Response.json([]);
+    const body = Promise.withResolvers<string>();
+    vi.spyOn(response, 'text').mockReturnValue(body.promise);
+    fetchSpy.mockResolvedValueOnce(response).mockImplementation(hangUntilAborted);
+    const pending = svc.queryDataset({ ...page, order: 'bbl' }, createMockContext());
+    await vi.advanceTimersByTimeAsync(20_000);
+    body.resolve('[{"bbl":"1"}]');
+    expect(await pending).toMatchObject({
+      rows: [{ bbl: '1' }],
+      assembledQuery: '$order=bbl $limit=2',
+    });
+    expect(limits()).toEqual(['2']);
+  });
+
+  it.each([
+    { order: 'bbl' },
+    { group: 'bbl', select: 'bbl, count(*) as n', having: 'n > 1' },
+    { select: '  DiStInCt\nbbl' },
+    { select: 'distinct(bbl)' },
+  ])('widens only after waiting for headers, preserving all other clauses: %o', async (clauses) => {
+    fetchSpy
+      .mockImplementationOnce(hangUntilAborted)
+      .mockResolvedValueOnce(Response.json([{ bbl: '1' }, { bbl: '2' }, { bbl: '3' }]));
+    const pending = svc.queryDataset(
+      { ...page, ...clauses, offset: 7, where: 'bbl IS NOT NULL', search: 'heat' },
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(limits()).toEqual(['2']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(limits()).toEqual(['2', '5000']);
+    const urls = fetchSpy.mock.calls.map(([url]) => String(url));
+    expect(urls[1]).toBe(urls[0]?.replace('limit=2', 'limit=5000'));
+    expect(await pending).toMatchObject({ rows: [{ bbl: '1' }, { bbl: '2' }], totalCount: 10 });
+    expect(fetchSpy.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it.each([
+    { order: 'bbl', limit: 5000 },
+    { select: 'distinct_count' },
+    { select: "'distinct bbl' as label" },
+    { where: 'bbl IS NOT NULL' },
+  ])('never widens a full-size or ordinary unordered read: %o', async (opts) => {
+    fetchSpy.mockImplementation(answerAfter(10_000, () => Response.json([])));
+    const pending = svc.queryDataset({ ...page, ...opts }, createMockContext());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await pending).toMatchObject({ rows: [] });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [0, 0, undefined],
+    [0, 7, 5],
+    [1, 7, 8],
+    [2, 7, 9],
+    [5000, 7, 6000],
+  ] as const)(
+    'counts a wider read of %i at offset %i before slicing',
+    async (length, offset, total) => {
+      fetchSpy
+        .mockImplementationOnce(hangUntilAborted)
+        .mockResolvedValueOnce(Response.json(Array.from({ length }, () => ({ bbl: '1' }))))
+        .mockResolvedValueOnce(Response.json([{ n: length ? '6000' : '5' }]));
+      const pending = svc.queryDataset({ ...page, order: 'bbl', offset }, createMockContext());
+      await vi.advanceTimersByTimeAsync(50_000);
+      const result = await pending;
+      expect(result.totalCount).toBe(total);
+      expect(result.rowCount).toBe(Math.min(2, length));
+      expect(limits()).toEqual(total === 5 || total === 6000 ? ['2', '5000', null] : ['2', '5000']);
+    },
+  );
+
+  it.each([
+    () => new Response('busy', { status: 503 }),
+    () => Response.json({ message: 'slow down' }, { status: 429 }),
+    () => Response.json({}),
+    () => Response.json([{}], { headers: { 'X-SODA2-Fields': '[]' } }),
+    () => Response.json([null]),
+    () => Response.json([['not a row']]),
+    () => Response.json([{ bbl: '1' }, 2]),
+  ])('keeps a slow success after a failed wider read (%#)', async (failure) => {
+    fetchSpy
+      .mockImplementationOnce(answerAfter(49_999, () => Response.json([{ bbl: '1' }])))
+      .mockResolvedValueOnce(failure());
+    const pending = svc.queryDataset({ ...page, order: 'bbl' }, createMockContext());
+    await vi.advanceTimersByTimeAsync(49_999);
+    expect(await pending).toMatchObject({ rows: [{ bbl: '1' }] });
+    expect(limits()).toEqual(['2', '5000']);
+  });
+
+  it('aborts the wider read when the original wins', async () => {
+    fetchSpy
+      .mockImplementationOnce(answerAfter(8_000, () => Response.json([])))
+      .mockImplementation(hangUntilAborted);
+    const pending = svc.queryDataset({ ...page, order: 'bbl' }, createMockContext());
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(await pending).toMatchObject({ rows: [] });
+    expect(fetchSpy.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it('cancels both reads on caller abort', async () => {
+    const controller = new AbortController();
+    fetchSpy.mockImplementation(hangUntilAborted);
+    const { outcome } = track(
+      svc.queryDataset({ ...page, order: 'bbl' }, createMockContext({ signal: controller.signal })),
+    );
+    await vi.advanceTimersByTimeAsync(6_000);
+    controller.abort();
+    expect((await outcome).error).toBe(controller.signal.reason);
+    expect(limits()).toEqual(['2', '5000']);
+    for (const [, init] of fetchSpy.mock.calls) expect(init?.signal?.aborted).toBe(true);
+  });
+
   /** Each entry point that reaches an upstream: its first host, and the requests a hung upstream sees. */
   const entryPoints: ReadonlyArray<[string, string, number, (ctx: Ctx) => Promise<unknown>]> = [
     [
@@ -5125,7 +5348,7 @@ describe('SocrataService per-call deadline (#59)', () => {
     [
       'queryDataset',
       'data.cityofnewyork.us',
-      1,
+      2,
       (ctx) =>
         svc.queryDataset(
           { domain: 'data.cityofnewyork.us', datasetId: 'erm2-nwe9', order: 'borough' },
@@ -5270,7 +5493,10 @@ describe('SocrataService per-call deadline (#59)', () => {
       .mockImplementation(hangUntilAborted);
 
     const { outcome } = track(
-      svc.queryDataset({ domain: 'data.cdc.gov', datasetId: 'bi63-dtpu' }, createMockContext()),
+      svc.queryDataset(
+        { domain: 'data.cdc.gov', datasetId: 'bi63-dtpu', order: 'year' },
+        createMockContext(),
+      ),
     );
     await vi.advanceTimersByTimeAsync(50_000);
 
@@ -5524,6 +5750,147 @@ describe('European Discovery catalog fallback and Discovery 404 gate (#90)', () 
       expect((err.data as Record<string, unknown>).reason).toBeUndefined();
       expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
+  });
+
+  describe('portal category lookup on empty scoped searches (#104)', () => {
+    const opts = { domain: 'data.cityofnewyork.us', categories: ['Missing'] };
+    const facets = [
+      { domain_category: 'Health', count: 76 },
+      { domain_category: '', count: 4 },
+    ];
+
+    it.each([
+      [['health'], false],
+      [['Health', 'HEALTH'], false],
+      [[' Health '], true],
+      [['Health', 'Missing'], true],
+    ] as const)(
+      'compares submitted names case-insensitively without trimming %j',
+      async (categories, show) => {
+        fetchSpy
+          .mockResolvedValueOnce(Response.json(EMPTY_DISCOVERY_BODY))
+          .mockResolvedValueOnce(Response.json({ results: facets }));
+        const found = await svc.findDatasets(
+          { ...opts, categories: [...categories] },
+          createMockContext(),
+        );
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(found.portalCategories).toEqual(show ? facets : undefined);
+      },
+    );
+
+    it.each([
+      { categories: [] },
+      { categories: [' ', ''] },
+      { categories: ['Health'], offset: 100 },
+    ])('skips blank filters and past-end pages (%j)', async (args) => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({ results: [], resultSetSize: 'offset' in args ? 76 : 0 }),
+      );
+      await svc.findDatasets({ ...opts, ...args }, createMockContext());
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['no categories', () => Response.json({ results: [] })],
+      ['invalid body', () => new Response('invalid JSON')],
+      ['missing results', () => Response.json({})],
+      ['missing name', () => Response.json({ results: [...facets, { count: 5 }] })],
+      ['negative count', () => Response.json({ results: [{ domain_category: 'A', count: -2 }] })],
+      [
+        'fractional count',
+        () => Response.json({ results: [{ domain_category: 'A', count: 1.5 }] }),
+      ],
+      ['null count', () => Response.json({ results: [{ domain_category: 'A', count: null }] })],
+      [
+        'off-host redirect',
+        () => redirectedResponse(Response.json({ results: facets }), 'https://example.com/x'),
+      ],
+      ['unavailable', () => new Response('busy', { status: 503 })],
+      [
+        'network failure',
+        () => {
+          throw new TypeError('offline');
+        },
+      ],
+    ] as const)('keeps the empty result without retry on %s', async (_name, response) => {
+      fetchSpy
+        .mockResolvedValueOnce(Response.json(EMPTY_DISCOVERY_BODY))
+        .mockImplementationOnce(async () => response());
+      expect(await svc.findDatasets(opts, createMockContext())).toEqual({
+        results: [],
+        totalCount: 0,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      [0, 2500],
+      [49000, 1000],
+    ])('caps the lookup after %i ms of search at %i ms', async (elapsed, budget) => {
+      vi.useFakeTimers();
+      fetchSpy
+        .mockImplementationOnce(answerAfter(elapsed, () => Response.json(EMPTY_DISCOVERY_BODY)))
+        .mockImplementationOnce(hangUntilAborted);
+      const { state, outcome } = track(svc.findDatasets(opts, createMockContext()));
+      await vi.advanceTimersByTimeAsync(elapsed + budget - 1);
+      expect(state.settled).toBe(false);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.settled).toBe(true);
+      expect((await outcome).value).toEqual({ results: [], totalCount: 0 });
+      expect(fetchSpy.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+    });
+
+    it('propagates cancellation in the category request', async () => {
+      const controller = new AbortController();
+      fetchSpy
+        .mockResolvedValueOnce(Response.json(EMPTY_DISCOVERY_BODY))
+        .mockImplementationOnce(async () => {
+          controller.abort(new Error('caller stopped'));
+          return Response.json({ results: facets });
+        });
+      await expect(
+        svc.findDatasets(opts, createMockContext({ signal: controller.signal })),
+      ).rejects.toThrow('caller stopped');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['any', 'community', 'official'] as const)(
+      'keeps %s across EU fallback and sends only the portal scope to EU facets',
+      async (provenance) => {
+        fetchSpy
+          .mockResolvedValueOnce(
+            Response.json({ error: 'Domain not found: opendata.rdw.nl' }, { status: 404 }),
+          )
+          .mockResolvedValueOnce(Response.json(EMPTY_DISCOVERY_BODY))
+          .mockResolvedValueOnce(Response.json({ results: facets }));
+        const found = await svc.findDatasets(
+          {
+            ...opts,
+            domain: 'https://OPENDATA.RDW.NL/',
+            only: 'datasets',
+            order: 'created_at',
+            provenance,
+          },
+          createMockContext(),
+        );
+        expect(found.portalCategories).toEqual(facets);
+        const urls = fetchSpy.mock.calls.map(([input]) => new URL(String(input)));
+        expect(urls.map((url) => url.origin)).toEqual([
+          DISCOVERY_ORIGIN,
+          EU_DISCOVERY_ORIGIN,
+          EU_DISCOVERY_ORIGIN,
+        ]);
+        expect(urls[0]?.search).toBe(urls[1]?.search);
+        expect(urls[1]?.searchParams.get('provenance')).toBe(
+          provenance === 'any' ? null : provenance,
+        );
+        expect(urls[2]?.href).toBe(
+          'https://api.eu.socrata.com/api/catalog/v1/domain_categories?domains=opendata.rdw.nl&search_context=opendata.rdw.nl',
+        );
+      },
+    );
   });
 
   describe('domain-scoped findDatasets US → EU fallback', () => {

@@ -59,6 +59,9 @@ function discoveryResults(count: number, start = 0) {
   }));
 }
 
+const OFFICIAL_NOTICE =
+  'Unscoped searches default to official assets. Set provenance: "any" to include community assets.';
+
 const WINDOW_TAIL =
   'The Discovery catalog serves only the first 10,000 matches of a search, so no later page exists; narrow the search with domain, query, or only, or with categories or tags alongside domain, to reach the rest.';
 
@@ -85,7 +88,7 @@ describe('findDatasets', () => {
   it.each([
     [
       { query: 'xyzabcnotreal' },
-      'No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal.',
+      `No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal. ${OFFICIAL_NOTICE}`,
     ],
     [
       { domain: 'data.seattle.gov', query: 'xyzabcnotreal' },
@@ -97,7 +100,7 @@ describe('findDatasets', () => {
     ],
     [
       { domain: '  ', query: 'xyzabcnotreal', tags: [] },
-      'No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal.',
+      `No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal. ${OFFICIAL_NOTICE}`,
     ],
   ])(
     'offers only the levers the empty search can pull on both surfaces (%j)',
@@ -178,7 +181,7 @@ describe('findDatasets', () => {
     const result = await runToolContract(findDatasets, { query: 'restaurant', offset: 10 });
 
     expect((result.structuredContent as Record<string, unknown>).notice).toBe(
-      'The offset 10 is past the end of the 1 matching dataset. Page with an offset below 1.',
+      `The offset 10 is past the end of the 1 matching dataset. Page with an offset below 1. ${OFFICIAL_NOTICE}`,
     );
   });
 
@@ -188,7 +191,7 @@ describe('findDatasets', () => {
     const result = await runToolContract(findDatasets, { query: 'xyzabcnotreal', offset: 20 });
 
     expect((result.structuredContent as Record<string, unknown>).notice).toBe(
-      'No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal.',
+      `No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal. ${OFFICIAL_NOTICE}`,
     );
   });
 
@@ -390,8 +393,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
       expect.objectContaining({ limit: 100, offset: 0 }),
       expect.anything(),
     );
-    const notice =
-      'The requested limit 1000 was served as 100: the per-call cap is 100. Continue with offset 100.';
+    const notice = `The requested limit 1000 was served as 100: the per-call cap is 100. Continue with offset 100. ${OFFICIAL_NOTICE}`;
     const sc = result.structuredContent as Record<string, unknown> & { results: unknown[] };
     expect(sc.results).toHaveLength(100);
     expect(sc.notice).toBe(notice);
@@ -409,14 +411,14 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
       expect.anything(),
     );
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      'The requested limit 250 was served as 100: the per-call cap is 100. Continue with offset 300.',
+      `The requested limit 250 was served as 100: the per-call cap is 100. Continue with offset 300. ${OFFICIAL_NOTICE}`,
     );
   });
 
   it('adds no notice for a limit at the cap', async () => {
     mockFindDatasets.mockResolvedValue({ results: discoveryResults(100), totalCount: 5000 });
 
-    const result = await runToolContract(def, { limit: 100 });
+    const result = await runToolContract(def, { provenance: 'any', limit: 100 });
 
     expect(mockFindDatasets).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 100 }),
@@ -428,7 +430,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
   it('adds no notice when an over-cap page already holds every match', async () => {
     mockFindDatasets.mockResolvedValue({ results: discoveryResults(25), totalCount: 25 });
 
-    const result = await runToolContract(def, { limit: 1000 });
+    const result = await runToolContract(def, { provenance: 'any', limit: 1000 });
 
     expect(mockFindDatasets).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 100 }),
@@ -447,7 +449,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
       expect.objectContaining({ limit: 5, offset: 9995 }),
       expect.anything(),
     );
-    const notice = `The requested limit 10 was served as 5: this page ends at match 10,000. ${WINDOW_TAIL}`;
+    const notice = `The requested limit 10 was served as 5: this page ends at match 10,000. ${WINDOW_TAIL} ${OFFICIAL_NOTICE}`;
     const sc = result.structuredContent as Record<string, unknown> & { results: unknown[] };
     expect(sc.results).toHaveLength(5);
     expect(sc.notice).toBe(notice);
@@ -466,7 +468,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
       expect.anything(),
     );
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      `The requested limit 1000 was served as 50: the per-call cap is 100, and this page ends at match 10,000. ${WINDOW_TAIL}`,
+      `The requested limit 1000 was served as 50: the per-call cap is 100, and this page ends at match 10,000. ${WINDOW_TAIL} ${OFFICIAL_NOTICE}`,
     );
   });
 
@@ -484,7 +486,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
     );
     const notice = (result.structuredContent as { notice?: string }).notice;
     expect(notice).toBe(
-      `The requested limit 1000 was served as 100: the per-call cap is 100, and this page ends at match 10,000. ${WINDOW_TAIL}`,
+      `The requested limit 1000 was served as 100: the per-call cap is 100, and this page ends at match 10,000. ${WINDOW_TAIL} ${OFFICIAL_NOTICE}`,
     );
     expect(notice).not.toContain('Continue with offset');
   });
@@ -492,7 +494,12 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
   it('serves an in-window page unchanged (offset 9990, limit 10)', async () => {
     mockFindDatasets.mockResolvedValue({ results: discoveryResults(10, 9990), totalCount: 10_000 });
 
-    const result = await runToolContract(def, { only: 'datasets', limit: 10, offset: 9990 });
+    const result = await runToolContract(def, {
+      provenance: 'any',
+      only: 'datasets',
+      limit: 10,
+      offset: 9990,
+    });
 
     expect(mockFindDatasets).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 10, offset: 9990 }),
@@ -506,7 +513,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
   it('adds no window notice when the matches end before match 10,000', async () => {
     mockFindDatasets.mockResolvedValue({ results: discoveryResults(3, 9995), totalCount: 9998 });
 
-    const result = await runToolContract(def, { limit: 10, offset: 9995 });
+    const result = await runToolContract(def, { provenance: 'any', limit: 10, offset: 9995 });
 
     expect(mockFindDatasets).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 5 }),
@@ -543,7 +550,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
   it('flags totalCount as a lower bound when it reaches 10,000', async () => {
     mockFindDatasets.mockResolvedValue({ results: discoveryResults(1), totalCount: 10_000 });
 
-    const result = await runToolContract(def, { only: 'datasets', limit: 1 });
+    const result = await runToolContract(def, { provenance: 'any', only: 'datasets', limit: 1 });
 
     const sc = result.structuredContent as Record<string, unknown>;
     expect(sc.totalCount).toBe(10_000);
@@ -574,7 +581,7 @@ describe('findDatasets per-call cap and the 10,000-match window (#53, #55)', () 
     const result = await runToolContract(def, { query: 'xyzabcnotreal', limit: 1000 });
 
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      'No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal.',
+      `No datasets matched with query="xyzabcnotreal". Try broader search terms. Unscoped searches cover the US catalog only; pass domain to search a European portal. ${OFFICIAL_NOTICE}`,
     );
   });
 
@@ -637,7 +644,7 @@ describe('findDatasets through the Discovery client (#53, #55)', () => {
     expect(sc.results.at(-1)?.dataset_id).toBe('abcd-9999');
     expect(sc.totalCountCapped).toBe(true);
     expect(sc.notice).toBe(
-      `The requested limit 1000 was served as 50: the per-call cap is 100, and this page ends at match 10,000. ${WINDOW_TAIL}`,
+      `The requested limit 1000 was served as 50: the per-call cap is 100, and this page ends at match 10,000. ${WINDOW_TAIL} ${OFFICIAL_NOTICE}`,
     );
   });
 
@@ -717,6 +724,7 @@ describe('findDatasets categories and tags need domain, through the Discovery cl
     const sent = new URL(String(fetchSpy.mock.calls[0]?.[0])).searchParams;
     expect([...sent.entries()]).toEqual([
       ['q', 'covid'],
+      ['provenance', 'official'],
       ['limit', '10'],
     ]);
   });
@@ -728,6 +736,7 @@ describe('findDatasets categories and tags need domain, through the Discovery cl
       { query: 'covid', tags: [''] },
       [
         ['q', 'covid'],
+        ['provenance', 'official'],
         ['limit', '10'],
       ],
     ],
@@ -735,6 +744,7 @@ describe('findDatasets categories and tags need domain, through the Discovery cl
       { query: 'covid', categories: ['  '], tags: ['', ' '] },
       [
         ['q', 'covid'],
+        ['provenance', 'official'],
         ['limit', '10'],
       ],
     ],
@@ -779,7 +789,7 @@ describe('findDatasets categories and tags need domain, through the Discovery cl
     const result = await runToolContract(def, args);
 
     expect(result.isError).toBeFalsy();
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes('categories' in args ? 2 : 1);
     const sent = new URL(String(fetchSpy.mock.calls[0]?.[0])).searchParams;
     expect([...sent.entries()]).toEqual(params);
   });
@@ -897,7 +907,170 @@ describe('findDatasets description truncation (#87) and portal URL (#89) through
     vi.restoreAllMocks();
   });
 
-  it('flags 4,000-character descriptions on both surfaces after the sealed blockquote and omits others (#87)', async () => {
+  it.each([
+    [{}, 'official', true],
+    [{ domain: '  ' }, 'official', true],
+    [{ provenance: 'official' }, 'official', false],
+    [{ provenance: 'any' }, null, false],
+    [{ provenance: 'community' }, 'community', false],
+    [{ domain: 'data.nola.gov', provenance: 'official' }, 'official', false],
+    [{ domain: 'data.nola.gov', provenance: 'community' }, 'community', false],
+    [{ domain: 'data.nola.gov', provenance: 'any' }, null, false],
+  ] as const)(
+    'requests provenance before paging and retains the upstream page (%j)',
+    async (args, expected, implicit) => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          results: [
+            {
+              resource: { id: 'rcm3-fn58', provenance: 'community' },
+              metadata: { domain: 'data.nola.gov' },
+            },
+          ],
+          resultSetSize: 11,
+        }),
+      );
+      const result = await runToolContract(def, {
+        ...args,
+        offset: 10,
+        query: 'Permits',
+        only: 'datasets',
+      });
+      const sent = new URL(String(fetchSpy.mock.calls[0]?.[0])).searchParams;
+      expect(sent.get('provenance')).toBe(expected);
+      expect(sent.get('offset')).toBe('10');
+      expect(result.structuredContent).toMatchObject({
+        results: [{ dataset_id: 'rcm3-fn58', provenance: 'community' }],
+        totalCount: 11,
+      });
+      expect(contentText(result)).toContain('**Provenance:** community');
+      if (implicit) {
+        expect(result.structuredContent).toHaveProperty('notice', OFFICIAL_NOTICE);
+        expect(contentText(result)).toContain(OFFICIAL_NOTICE);
+      } else {
+        expect(result.structuredContent).not.toHaveProperty('notice');
+        expect(contentText(result)).not.toContain(OFFICIAL_NOTICE);
+      }
+    },
+  );
+
+  it('lists every portal-wide category count on both surfaces for a mixed miss, escaping portal text', async () => {
+    fetchSpy
+      .mockResolvedValueOnce(Response.json({ results: [], resultSetSize: 0 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          results: [
+            { domain_category: 'Health', count: 76 },
+            { domain_category: '*Parks* [x](https://example.org)\n# heading', count: 0 },
+            { domain_category: 'Housing & Development', count: 208 },
+            { domain_category: '', count: 87 },
+          ],
+        }),
+      );
+    const result = await runToolContract(def, {
+      domain: 'https://data.seattle.gov/',
+      categories: ['Health', 'Unknown'],
+      query: 'nothing',
+      tags: ['foo', 'bar'],
+      provenance: 'community',
+      limit: 1,
+    });
+    const notice = (result.structuredContent as { notice: string }).notice;
+    expect(notice).toContain('remove category/tag filters');
+    expect(notice).toContain('portal-wide');
+    expect(notice).toContain('Health (76)');
+    expect(notice).toContain('Housing & Development (208)');
+    expect(notice).toContain('\\*Parks\\* \\[x\\](https://example.org)&#10;\\# heading (0)');
+    expect(notice).toContain('"" (87)');
+    expect(contentText(result)).toContain(`> ${notice}`);
+    expect(new MarkdownIt().render(contentText(result))).not.toMatch(/<a |<h1|<em>/);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const facet = new URL(String(fetchSpy.mock.calls[1]?.[0]));
+    expect(facet.pathname).toBe('/api/catalog/v1/domain_categories');
+    expect([...facet.searchParams]).toEqual([
+      ['domains', 'data.seattle.gov,cos-data.seattle.gov'],
+      ['search_context', 'data.seattle.gov'],
+    ]);
+  });
+
+  it('preserves scoped community assets, page order and update time independently of publication', async () => {
+    const resources = [
+      {
+        id: 'rcm3-fn58',
+        name: 'Permits',
+        provenance: 'community',
+        createdAt: '2014-08-01T19:10:59.000Z',
+        publication_date: '2025-01-01T00:00:00.000Z',
+        data_updated_at: '2026-01-01T00:00:00.000Z',
+      },
+      { id: 'abcd-efgh', name: 'Sparse', publication_date: '2024-01-01T00:00:00.000Z' },
+    ];
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        results: resources.map((resource) => ({ resource, metadata: { domain: 'data.nola.gov' } })),
+        resultSetSize: 12,
+      }),
+    );
+    const result = await runToolContract(def, {
+      domain: 'data.nola.gov',
+      order: 'created_at',
+      offset: 10,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const sent = new URL(String(fetchSpy.mock.calls[0]?.[0])).searchParams;
+    expect(sent.has('provenance')).toBe(false);
+    expect(sent.get('order')).toBe('created_at');
+    expect(sent.get('offset')).toBe('10');
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 12,
+      results: [
+        { dataset_id: 'rcm3-fn58', data_updated_at: '2026-01-01T00:00:00.000Z' },
+        { dataset_id: 'abcd-efgh' },
+      ],
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Last updated:** 2026-01-01T00:00:00.000Z');
+    expect(text).not.toContain('2025-01-01');
+    expect(text).not.toContain('2024-01-01');
+    expect(result.structuredContent).toMatchObject({
+      results: [{ created_at: '2014-08-01T19:10:59.000Z' }, {}],
+    });
+    expect(text).toContain('**Created:** 2014-08-01T19:10:59.000Z');
+    expect(text.match(/\*\*Created:\*\*/g)).toHaveLength(1);
+  });
+
+  it('omits invalid creation and missing provenance without inferring fields from a filter or an update', async () => {
+    const resources = [
+      {
+        createdAt: '2019-02-29T00:00:00Z',
+        provenance: ' ',
+        data_updated_at: '2025-01-01T00:00:00Z',
+      },
+      { createdAt: null, provenance: 1 },
+      { createdAt: '2024-02-29T12:00:00+01:00', provenance: '*publisher*' },
+    ];
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({ results: resources.map((resource) => ({ resource })), resultSetSize: 3 }),
+    );
+    const result = await runToolContract(def, {});
+    const { results } = result.structuredContent as { results: Record<string, unknown>[] };
+    expect(results).toHaveLength(3);
+    for (const row of results.slice(0, 2)) {
+      expect(row).not.toHaveProperty('created_at');
+      expect(row).not.toHaveProperty('provenance');
+    }
+    expect(results[2]).toMatchObject({
+      created_at: '2024-02-29T12:00:00+01:00',
+      provenance: '*publisher*',
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Provenance:** \\*publisher\\*');
+    expect(text).toContain('**Created:** 2024-02-29T12:00:00+01:00');
+    expect(text.match(/\*\*Created:\*\*/g)).toHaveLength(1);
+    expect(text.match(/\*\*Last updated:\*\*/g)).toHaveLength(1);
+  });
+
+  it('flags raw 3,999 and 4,000-character descriptions after the sealed blockquote (#87, #93)', async () => {
     const midTagSuffix = '<u><a href="htt';
     const exact4000 = `${'a'.repeat(4000 - midTagSuffix.length)}${midTagSuffix}`;
     const authored4000 = `${'x'.repeat(3999)}.`;
@@ -947,7 +1120,10 @@ describe('findDatasets description truncation (#87) and portal URL (#89) through
     expect(results[0]?.description_may_be_truncated).toBe(true);
     expect(results[1]?.description_may_be_truncated).toBe(true);
     expect(results[2]).not.toHaveProperty('description_may_be_truncated');
-    expect(results[3]).not.toHaveProperty('description_may_be_truncated');
+    expect(results[3]).toMatchObject({
+      description: 'b'.repeat(3999),
+      description_may_be_truncated: true,
+    });
     expect(results[4]).not.toHaveProperty('description_may_be_truncated');
 
     const sections = contentText(result).split('\n### ').slice(1);
@@ -957,7 +1133,9 @@ describe('findDatasets description truncation (#87) and portal URL (#89) through
     expect(sections[0]).toContain('socrata_get_dataset');
     expect(sections[1]).toContain('may be truncated');
     expect(sections[2]).not.toContain('may be truncated');
-    expect(sections[3]).not.toContain('may be truncated');
+    expect(sections[3]).toContain('b'.repeat(3999));
+    expect(sections[3]).toContain('\n\n**Note:** Description may be truncated');
+    expect(sections[3]).toContain('socrata_get_dataset');
     expect(sections[4]).not.toContain('may be truncated');
 
     // Verify the truncation note sits outside the description blockquote.
@@ -1171,7 +1349,8 @@ describe('blank optional fields under mcp-ts-core blank_as_absent (#86)', () => 
   it.each([
     ['only', { only: '' }],
     ['order', { order: '' }],
-    ['combined only, order, domain, and query', { only: '', order: '', domain: '', query: '' }],
+    ['provenance', { provenance: '' }],
+    ['combined filters', { only: '', order: '', domain: '', query: '', provenance: '' }],
   ])(
     'treats blank %s as omitted under default blank_as_absent on both surfaces',
     async (_l, args) => {
@@ -1193,6 +1372,7 @@ describe('blank optional fields under mcp-ts-core blank_as_absent (#86)', () => 
   it.each([
     ['only', { only: '' }],
     ['order', { order: '' }],
+    ['provenance', { provenance: '' }],
   ])('rejects blank %s with -32602 when blankAsUnset is false', async (field, args) => {
     stubSingleHit();
 
@@ -1213,6 +1393,8 @@ describe('blank optional fields under mcp-ts-core blank_as_absent (#86)', () => 
     ['whitespace order', { order: '   ' }],
     ['invalid only', { only: 'invalid' }],
     ['invalid order', { order: 'invalid' }],
+    ['invalid provenance', { provenance: 'verified' }],
+    ['whitespace provenance', { provenance: '   ' }],
   ])('rejects %s with -32602 before calling the service', async (_label, args) => {
     stubSingleHit();
 
@@ -1233,6 +1415,7 @@ describe('blank optional fields under mcp-ts-core blank_as_absent (#86)', () => 
       { type?: string; enum?: string[] }
     >;
 
+    expect(properties.provenance?.enum).toEqual(['official', 'community', 'any']);
     expect(properties.only).toMatchObject({
       type: 'string',
       enum: ['datasets', 'maps', 'files', 'calendars', 'stories'],

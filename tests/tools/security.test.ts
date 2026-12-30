@@ -97,7 +97,7 @@ describe('input validation — schema boundaries', () => {
       expect.anything(),
     );
     expect((result.structuredContent as { notice?: string }).notice).toBe(
-      'The requested limit 101 was served as 100: the per-call cap is 100. Continue with offset 100.',
+      'The requested limit 101 was served as 100: the per-call cap is 100. Continue with offset 100. Unscoped searches default to official assets. Set provenance: "any" to include community assets.',
     );
   });
 

@@ -3,6 +3,9 @@
  * @module services/socrata/types
  */
 
+/** Prefix of Socrata's system computed-region columns — geospatial join artifacts. */
+export const COMPUTED_REGION_PREFIX = ':@computed_region_';
+
 /** A column from the dataset schema (views API). */
 export type DatasetColumn = {
   fieldName: string;
@@ -41,6 +44,8 @@ export type DatasetMetadata = {
   assetType?: string;
   /** Hosted file download metadata when the views record exposes a `blobId`. */
   file?: DatasetFile;
+  /** Supporting documents in portal order, independent of the asset's own file. */
+  attachments?: { url: string; name?: string }[];
   /** Deduplicated external HTTP(S) URLs on link assets (`href`, `federated_href`). */
   externalUrls?: string[];
   /** Saved SoQL defining a filtered view, copied verbatim from views `queryString`. */
@@ -48,8 +53,14 @@ export type DatasetMetadata = {
   description?: string;
   category?: string;
   tags: string[];
+  /** Publisher's description of one row, excluding the default label. */
+  rowLabel?: string;
+  /** API name of the column the publisher declared as the row identifier. */
+  rowIdentifier?: string;
   rowCount?: number;
   rowCountSource?: RowCountSource;
+  provenance?: string;
+  createdAt?: string;
   dataUpdatedAt?: string;
   license?: string;
   attribution?: string;
@@ -70,8 +81,10 @@ export type DiscoveryResult = {
   /** IDs of the assets this one is built from, from Discovery `resource.parent_fxf`, in its order. */
   parentDatasetIds?: string[];
   description?: string;
-  /** True when raw Discovery `resource.description.length === 4000` (Discovery's truncation limit). */
+  /** Discovery can drop a trailing space at its 4,000-character cut. */
   descriptionMayBeTruncated?: boolean;
+  provenance?: string;
+  createdAt?: string;
   category?: string;
   tags: string[];
   /** SoQL field names from Discovery `columns_field_name`, `:@computed_region_*` dropped. */
@@ -90,6 +103,7 @@ export type DiscoveryResult = {
 export type PortalEntry = {
   domain: string;
   organization?: string;
+  location: string;
   datasetCount: number | null;
 };
 
@@ -97,6 +111,7 @@ export type PortalEntry = {
 export type FindDatasetsOptions = {
   query?: string;
   domain?: string;
+  provenance?: 'official' | 'community' | 'any';
   categories?: string[];
   tags?: string[];
   only?: 'datasets' | 'maps' | 'files' | 'calendars' | 'stories';
@@ -119,6 +134,9 @@ export type QueryDatasetOptions = {
   offset?: number;
 };
 
+/** Maximum inline page size and the wider SODA read size for stalled queries. */
+export const QUERY_LIMIT_CAP = 5_000;
+
 /** Result of a SoQL query. */
 export type QueryResult = {
   rows: Record<string, unknown>[];
@@ -126,12 +144,13 @@ export type QueryResult = {
   /** Portal hostname queried, normalized from the caller's domain. */
   domain: string;
   /**
-   * Rows the query returns as written (groups, distinct values), from the
-   * best-effort recount run when the page filled the limit or came back empty
-   * past offset 0. Absent when no recount ran or it failed.
+   * Matching rows (groups or distinct values where applicable), from a short
+   * wider read or a best-effort recount of a full or overshot page.
    */
   totalCount?: number;
   assembledQuery: string;
+  /** Page width from X-SODA2-Fields, including duplicate and all-null columns even without types. */
+  fieldCount?: number;
   /**
    * SODA type of each returned field (`number`, `text`, `floating_timestamp`,
    * `boolean`, geo types, …), keyed by field name in header order — from the

@@ -375,6 +375,58 @@ describe('datasetResource', () => {
       },
     );
 
+    it('returns community provenance and UTC creation time from one views response', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({ id: 'rcm3-fn58', provenance: 'community', createdAt: 1406920259 }),
+      );
+      const params = datasetResource.params!.parse({
+        domain: 'data.nola.gov',
+        datasetId: 'rcm3-fn58',
+      });
+      const result = datasetResource.output!.parse(
+        await datasetResource.handler(params, createMockContext()),
+      );
+      expect(result).toMatchObject({
+        provenance: 'community',
+        created_at: '2014-08-01T19:10:59.000Z',
+      });
+      expect(result).not.toHaveProperty('data_updated_at');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('includes attachments and row semantics from the same views response', async () => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          id: '43nn-pn8j',
+          metadata: {
+            rowLabel: 'Restaurant Citations ',
+            attachments: [{ assetId: 'doc', name: 'Dictionary' }, { blobId: 'old' }],
+          },
+          rowIdentifierColumnId: 17,
+          columns: [{ id: 17, fieldName: 'citation_id' }],
+        }),
+      );
+      const params = datasetResource.params!.parse({
+        domain: 'data.cityofnewyork.us',
+        datasetId: '43NN-PN8J',
+      });
+      const result = datasetResource.output!.parse(
+        await datasetResource.handler(params, createMockContext()),
+      );
+      expect(result).toMatchObject({
+        row_label: 'Restaurant Citations',
+        row_identifier: 'citation_id',
+        attachments: [
+          {
+            name: 'Dictionary',
+            url: 'https://data.cityofnewyork.us/api/views/43nn-pn8j/files/doc',
+          },
+          { url: 'https://data.cityofnewyork.us/api/assets/old' },
+        ],
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
     it('exposes url, file, external_urls, and canonical alias url on the dataset resource (#89)', async () => {
       fetchSpy.mockResolvedValueOnce(
         Response.json({
@@ -395,6 +447,9 @@ describe('datasetResource', () => {
         ),
       );
       expect(fileRes.url).toBe('https://data.ny.gov/d/7ruf-yihe');
+      expect(fileRes).not.toHaveProperty('attachments');
+      expect(fileRes).not.toHaveProperty('row_label');
+      expect(fileRes).not.toHaveProperty('row_identifier');
       expect(fileRes.file).toEqual({
         url: 'https://data.ny.gov/api/views/7ruf-yihe/files/7bc69e70-7f8f-42be-9ef5-c01d3c2a56c8',
         name: 'OpenDataProgramOverview v2.0 April 2026.pdf',

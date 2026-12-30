@@ -18,11 +18,8 @@ import { getDataset } from '@/mcp-server/tools/definitions/get-dataset.tool.js';
 import { listPortals } from '@/mcp-server/tools/definitions/list-portals.tool.js';
 import { queryDataset } from '@/mcp-server/tools/definitions/query-dataset.tool.js';
 import { setCanvas } from '@/services/canvas-accessor.js';
-import {
-  initSocrataService,
-  KNOWN_PORTAL_COUNT,
-  resetPortalCountCache,
-} from '@/services/socrata/socrata-service.js';
+import { KNOWN_PORTAL_COUNT } from '@/services/socrata/known-portals.js';
+import { initSocrataService, resetPortalCountCache } from '@/services/socrata/socrata-service.js';
 import {
   IJZP_FIELDS,
   IJZP_TYPES,
@@ -467,17 +464,47 @@ describe('the 50-second call deadline on every tool that reaches an upstream (#5
     };
     expect(KNOWN_PORTAL_COUNT).toBe(61);
     expect(structured.totalCount).toBe(KNOWN_PORTAL_COUNT);
-    expect(structured.portals).toHaveLength(50);
+    expect(structured.portals).toHaveLength(61);
     expect(structured.portals.every((p) => p.dataset_count === null)).toBe(true);
     const text = contentText(result);
     expect(text).toContain('| data.cityofchicago.org | City of Chicago | unavailable |');
     expect(text).not.toContain('retry_deadline_exceeded');
   });
 
-  it('names the query levers in the socrata_query_dataset recovery', () => {
+  it('keeps the served page on both surfaces when only the wider query answers', async () => {
+    fetchSpy
+      .mockImplementationOnce(hangUntilAborted)
+      .mockResolvedValueOnce(json([{ bbl: '*first*' }, { bbl: 'second' }, { bbl: 'hidden' }]));
+    const pending = runToolContract(queryDataset, {
+      domain: 'data.cityofnewyork.us',
+      dataset_id: 'erm2-nwe9',
+      order: 'bbl',
+      limit: 2,
+      offset: 7,
+      stage: false,
+    });
+    await vi.advanceTimersByTimeAsync(50_000);
+    const result = await pending;
+    expect(result.structuredContent).toMatchObject({
+      rows: [{ bbl: '*first*' }, { bbl: 'second' }],
+      row_count: 2,
+      total_count: 10,
+      assembled_query: '$order=bbl $limit=2 $offset=7',
+      truncated: true,
+    });
+    const text = contentText(result);
+    expect(text).toContain('$order=bbl $limit=2 $offset=7');
+    expect(text).toContain('Total matching rows: 10');
+    expect(text).toContain('first');
+    expect(text).toContain('second');
+    expect(text).not.toContain('hidden');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('recommends narrowing the query without prescribing a smaller page', () => {
     const recovery = deadlineOf(queryDataset.errors)?.recovery;
     expect(recovery).toContain('where');
-    expect(recovery).toContain('limit');
+    expect(recovery).not.toContain('smaller limit');
     expect(recovery).toContain('order');
   });
 

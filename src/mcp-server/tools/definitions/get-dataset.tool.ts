@@ -22,7 +22,7 @@ import type { DatasetMetadata } from '@/services/socrata/types.js';
 export const getDataset = tool('socrata_get_dataset', {
   title: 'Get Dataset Schema',
   description:
-    "Fetch column schema, descriptions, row count, licensing, attribution and portal metadata for a Socrata dataset by ID. Call before socrata_query_dataset. In WHERE, compare number with a bare literal (year=2023), text with a single-quoted string (year='2023'), and calendar_date or floating_timestamp with a single-quoted ISO date (date >= '2026-10-01').",
+    "Fetch column schema, descriptions, row count, row label and identifier, attachments, licensing, attribution and portal metadata for a Socrata dataset by ID. Call before socrata_query_dataset. In WHERE, compare number with a bare literal (year=2023), text with a single-quoted string (year='2023'), and calendar_date or floating_timestamp with a single-quoted ISO date (date >= '2026-10-01').",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     domain: z
@@ -139,6 +139,8 @@ export const getDataset = tool('socrata_get_dataset', {
       const source = result.row_count_source ? ` (source: ${result.row_count_source})` : '';
       lines.push(`**Rows (approx.):** ${result.row_count.toLocaleString()}${source}`);
     }
+    if (result.provenance) lines.push(`**Provenance:** ${escapeTableCell(result.provenance)}`);
+    if (result.created_at) lines.push(`**Created:** ${result.created_at}`);
     if (result.data_updated_at) lines.push(`**Last updated:** ${result.data_updated_at}`);
     if (result.license) lines.push(`**License:** ${escapeMarkdownInline(result.license)}`);
     if (result.file) {
@@ -153,6 +155,12 @@ export const getDataset = tool('socrata_get_dataset', {
         `**File:** ${markdownLink(result.file.name ?? 'Download', result.file.url)}${suffix}`,
       );
     }
+    if (result.attachments?.length) {
+      lines.push('', '**Attachments:**');
+      for (const { name, url } of result.attachments) {
+        lines.push(`- ${markdownLink(name ?? 'Download', url)}`);
+      }
+    }
     if (result.external_urls?.length) {
       lines.push(
         '',
@@ -163,13 +171,10 @@ export const getDataset = tool('socrata_get_dataset', {
     if (result.view_query) {
       lines.push('', ...codeEcho('View query', result.view_query));
     }
-    const { attribution, attribution_link, custom_metadata } = result;
-    if (attribution || custom_metadata) {
-      lines.push(
-        '',
-        '**Portal metadata:**',
-        ...fencedJson(JSON.stringify({ attribution, custom_metadata }, null, 2)),
-      );
+    const { attribution, attribution_link, custom_metadata, row_label, row_identifier } = result;
+    if (attribution || custom_metadata || row_label || row_identifier) {
+      const metadata = { row_label, row_identifier, attribution, custom_metadata };
+      lines.push('', '**Portal metadata:**', ...fencedJson(JSON.stringify(metadata, null, 2)));
     }
     if (attribution_link) {
       lines.push('', `**Portal attribution link:** ${markdownLink('Source', attribution_link)}`);

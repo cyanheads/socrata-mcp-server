@@ -177,12 +177,17 @@ function sql(canvasId: string, statement: string) {
   );
 }
 
-beforeAll(() => {
+beforeAll(async () => {
   initSocrataService();
   const created = createCanvasService(parseConfig({ CANVAS_PROVIDER_TYPE: 'duckdb' }));
   if (!created) throw new Error('CANVAS_PROVIDER_TYPE=duckdb did not produce a canvas.');
   canvas = created;
   setCanvas(canvas);
+  // Load the native DuckDB provider during suite setup, outside the first query.
+  const ctx = createMockContext();
+  const instance = await canvas.acquire(undefined, ctx);
+  await instance.query('SELECT 1');
+  await canvas.drop(instance.canvasId, ctx);
 });
 
 afterEach(() => {
@@ -353,6 +358,66 @@ describe('socrata_query_dataset spill on a DuckDB canvas', () => {
 });
 
 describe('socrata_query_dataset staging: one bounded SODA request (#51)', () => {
+  it.each([
+    [6, 300000, 300000],
+    [7, 300000, 285714],
+    [39, 300000, 51282],
+    [40, 300000, 50000],
+    [41, 300000, 50000],
+    [7, 100000, 100000],
+    [undefined, 300000, 50000],
+    ['["id",null]', 300000, 50000],
+    ['broken', 49999, 49999],
+    [6, 1, 1],
+  ] as const)(
+    'uses page width %s for stage_limit %i, staging up to %i rows (#99)',
+    async (width, requested, cap) => {
+      const fields = typeof width === 'number' ? JSON.stringify(Array(width).fill('id')) : width;
+      serveSoda(CRIMES, fields ? { 'X-SODA2-Fields': fields } : {});
+      const result = await runToolContract(queryDataset, {
+        domain: 'data.cityofchicago.org',
+        dataset_id: 'ijzp-q8t2',
+        select: 'id, year',
+        limit: 5,
+        offset: 2,
+        stage_limit: requested,
+      });
+      const sc = result.structuredContent as Record<string, unknown>;
+      expect(sc).toMatchObject({
+        canvas_stage_limit: cap,
+        row_count: 5,
+        total_count: 150,
+        canvas_offset: 2,
+        canvas_row_count: cap === 1 ? 1 : 148,
+      });
+      expect(fetchMock.calls).toHaveLength(3);
+      expect(new URL(fetchMock.calls[2]!.request.url).searchParams.get('$limit')).toBe(String(cap));
+      const text = contentText(result);
+      expect(text).toContain(`up to ${cap.toLocaleString()} ${cap === 1 ? 'row' : 'rows'}`);
+      expect(text).toContain(cap === 1 ? '1 row staged' : '148 rows staged');
+      for (const surface of [String(sc.notice), text]) {
+        expect(surface.includes('Reduced stage_limit')).toBe(cap < requested);
+        if (cap < requested)
+          expect(surface).toContain(`Reduced stage_limit from 300,000 to ${cap.toLocaleString()}`);
+      }
+    },
+  );
+
+  it('keeps search, offset and order on the default staged copy and SEARCH on the recount', async () => {
+    serveSoda(CRIMES, CRIME_HEADERS);
+    const { result } = await spill({ limit: 1, offset: 2, order: 'id', search: 'Café' });
+    expect(result.canvas_row_count).toBe(148);
+    const params = fetchMock.calls.map(({ request }) => new URL(request.url).searchParams);
+    expect(params).toHaveLength(3);
+    expect(params[1]?.get('$query')).toContain("SEARCH 'Café'");
+    expect(Object.fromEntries(params[2]!)).toMatchObject({
+      $q: 'Café',
+      $offset: '2',
+      $order: 'id',
+      $limit: '50000',
+    });
+  });
+
   it('stages every matching row once under a non-unique order, in one request', async () => {
     // 12,000 rows over three primary_type values. As on SODA, each request
     // breaks ties its own way, so 5,000-row pages under order=primary_type overlap.
@@ -491,6 +556,55 @@ describe('socrata_query_dataset staging: one bounded SODA request (#51)', () => 
 });
 
 describe('socrata_query_dataset recount through the real service (#50, #52)', () => {
+  it('stages beyond a widened page from the original offset only when more rows match', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    fetchMock = createFetchMock([
+      {
+        match: (request) => new URL(request.url).pathname === '/resource/ijzp-q8t2.json',
+        respond: (request) => {
+          const params = new URL(request.url).searchParams;
+          if (params.get('$limit') === '2') return hang(request);
+          return Response.json(CRIMES.slice(Number(params.get('$offset'))), {
+            headers: CRIME_HEADERS,
+          });
+        },
+      },
+    ]);
+    fetchMock.install();
+    try {
+      const query = (offset: number) =>
+        runToolContract(queryDataset, {
+          domain: 'data.cityofchicago.org',
+          dataset_id: 'ijzp-q8t2',
+          order: 'id',
+          limit: 2,
+          offset,
+        });
+      const last = query(148);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const end = await last;
+      expect(end.structuredContent).toMatchObject({ row_count: 2, total_count: 150 });
+      expect(end.structuredContent).not.toHaveProperty('canvas_id');
+      expect(contentText(end)).not.toContain('rows staged');
+      const previous = query(146);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const result = await previous;
+      expect(result.structuredContent).toMatchObject({
+        row_count: 2,
+        total_count: 150,
+        canvas_offset: 146,
+        canvas_row_count: 4,
+        truncated: true,
+      });
+      expect(contentText(result)).toContain('4 rows staged');
+      expect(
+        fetchMock.calls.map(({ request }) => new URL(request.url).searchParams.get('$limit')),
+      ).toEqual(['2', '5000', '2', '5000', '50000']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   /** The recount requests the call sent. */
   const recounts = () =>
     fetchMock.calls.map((c) => new URL(c.request.url).searchParams).filter((p) => p.has('$query'));
@@ -831,7 +945,7 @@ describe('socrata_query_dataset stage input (#69)', () => {
     });
     expect(sc.canvas_id).toEqual(expect.any(String));
     expect(sc.notice).toBe(
-      `Rows filled the limit — more rows may match (exact count in total_count). Staged 150 rows as table "ijzp_q8t2_rows" on canvas ${String(sc.canvas_id)}: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy stops at 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`,
+      `Rows filled the limit — more rows may match (exact count in total_count). Staged 150 rows as table "ijzp_q8t2_rows" on canvas ${String(sc.canvas_id)}: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staging limit is 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`,
     );
     expect(acquire).toHaveBeenCalledTimes(1);
     expect(stagingRequests()).toHaveLength(1);
@@ -1045,7 +1159,7 @@ describe('socrata_query_dataset stage input (#69)', () => {
 
   it('describes stage and names it wherever the spill is described', () => {
     expect(queryDataset.input.shape.stage.description).toBe(
-      'Stage the matching rows on a canvas when more rows match past this page and the server has a canvas. Default true. Pass false to return the page alone, skipping the staging request; canvas_id and table_name then go unused.',
+      'Stage the matching rows on a canvas when more rows match past this page and the server has a canvas. Default true. Pass false to return the page alone, skipping the staging request; canvas_id, table_name and stage_limit then go unused.',
     );
     for (const text of [
       queryDataset.description,
@@ -1327,7 +1441,7 @@ describe('canvas_offset and positive-offset staging disclosure (#82)', () => {
     expect(sc.canvas_row_count).toBe(100);
     expect(sc.total_count).toBe(120);
     expect(sc.notice).toBe(
-      `Rows filled the limit — more rows may match (exact count in total_count). Staged 100 rows as table "t_43nn_pn8j_rows" on canvas ${String(sc.canvas_id)}: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy starts at offset 20 (excluding the 20 earlier rows) and stops at 50,000 rows from that offset — rerun with offset 0 to stage from the start, or page with offset for rows beyond it. Keep one unique order across offset pages (tie-break with :id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; restart at offset 0 if adding or changing order, and note live updates can still shift pages).`,
+      `Rows filled the limit — more rows may match (exact count in total_count). Staged 100 rows as table "t_43nn_pn8j_rows" on canvas ${String(sc.canvas_id)}: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy starts at offset 20 (excluding the 20 earlier rows) and has a limit of 50,000 rows from that offset — rerun with offset 0 to stage from the start, or page with offset for rows beyond it. Keep one unique order across offset pages (tie-break with :id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; restart at offset 0 if adding or changing order, and note live updates can still shift pages).`,
     );
     const text = contentText(result);
     const canvasLine = text.split('\n').find((l) => l.startsWith('**Canvas ID:**')) ?? '';
@@ -1383,7 +1497,7 @@ describe('canvas_offset and positive-offset staging disclosure (#82)', () => {
       'The requested limit 8000 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 6000.',
     );
     expect(String(clampedSc.notice)).toContain(
-      'The staged copy starts at offset 1000 (excluding the 1,000 earlier rows) and stops at 50,000 rows from that offset — rerun with offset 0 to stage from the start',
+      'The staged copy starts at offset 1000 (excluding the 1,000 earlier rows) and has a limit of 50,000 rows from that offset — rerun with offset 0 to stage from the start',
     );
     expect(String(clampedSc.notice)).toContain('Keep one unique order across offset pages');
     expect(fetchMock.calls).toHaveLength(3);
@@ -1426,7 +1540,7 @@ describe('canvas_offset and positive-offset staging disclosure (#82)', () => {
     });
     expect(String(cappedSc.notice)).toContain('Staged 50,000 rows as table "ijzp_q8t2_rows"');
     expect(String(cappedSc.notice)).toContain(
-      'The staged copy starts at offset 1000 (excluding the 1,000 earlier rows) and stops at 50,000 rows from that offset — rerun with offset 0 to stage from the start',
+      'The staged copy starts at offset 1000 (excluding the 1,000 earlier rows) and has a limit of 50,000 rows from that offset — rerun with offset 0 to stage from the start',
     );
     expect(contentText(capped)).toContain(
       '50,000 rows staged as table `ijzp_q8t2_rows` from offset 1000;',
@@ -1451,6 +1565,8 @@ describe('canvas_offset and positive-offset staging disclosure (#82)', () => {
     const frSc = failedRecount.structuredContent as Record<string, unknown>;
     expect(frSc).toMatchObject({ canvas_offset: 20, canvas_row_count: 130 });
     expect(frSc).not.toHaveProperty('total_count');
+    expect(String(frSc.notice)).toContain('Coverage beyond the staged rows is unknown');
+    expect(contentText(failedRecount)).toContain('Coverage beyond the staged rows is unknown');
     expect(String(frSc.notice)).not.toContain('total_count');
     expect(String(frSc.notice)).toContain(
       'The staged copy starts at offset 20 (excluding the 20 earlier rows)',
@@ -1841,6 +1957,70 @@ describe('headerless wide-table /api/views fallback, TRY_CAST disclosure, and #6
 });
 
 describe('deterministic column renaming and system-field preservation (#83)', () => {
+  it.each(
+    ['headers', 'views', 'neither'].flatMap((source) =>
+      [false, true].map((reverse) => ({ source, reverse })),
+    ),
+  )(
+    'keeps sparse collisions stable in SQL with $source, reverse=$reverse (#94)',
+    async ({ source, reverse }) => {
+      const stem = 'a'.repeat(63);
+      const week = `${stem}week`;
+      const flag = `${week}_flag`;
+      const second = `${'a'.repeat(61)}_2`;
+      const fields = [week, flag, 'foo', 'Foo', ':unseen', 'order'];
+      const types = ['number', 'text', 'number', 'text', 'text', 'number'];
+      const rows = [
+        { [week]: '17', foo: '8' },
+        { [flag]: 'no', Foo: 'case' },
+      ];
+      const page = reverse ? rows.toReversed() : rows;
+      if (source === 'views')
+        serveHeaderlessWithViews(
+          page,
+          () =>
+            Response.json({
+              id: 'ijzp-q8t2',
+              columns: fields.map((fieldName, i) => ({ fieldName, dataTypeName: types[i] })),
+            }),
+          'ijzp-q8t2',
+        );
+      else
+        serveSoda(
+          page,
+          source === 'headers'
+            ? { 'X-SODA2-Fields': JSON.stringify(fields), 'X-SODA2-Types': JSON.stringify(types) }
+            : {},
+        );
+      const result = await runToolContract(queryDataset, {
+        domain: 'data.cityofchicago.org',
+        dataset_id: 'ijzp-q8t2',
+        limit: 1,
+        ...(source === 'neither' ? { select: 'foo,Foo' } : {}),
+      });
+      const sc = result.structuredContent as Record<string, unknown>;
+      const inferred = source === 'neither';
+      const pairs = [[week, stem], [flag, second], inferred ? ['foo', 'foo_2'] : ['Foo', 'Foo_2']];
+      for (const [field_name, canvas_name] of pairs) {
+        expect(sc.canvas_renamed_columns).toContainEqual({ field_name, canvas_name });
+        expect(contentText(result)).toContain(`\`${field_name}\` → \`${canvas_name}\``);
+      }
+      const id = String(sc.canvas_id);
+      const schema = await describeTypes(id);
+      expect(schema[stem]).toBe(inferred ? 'VARCHAR' : 'DOUBLE');
+      expect(schema[second]).toBe('VARCHAR');
+      expect(schema._unseen).toBeUndefined();
+      expect(schema.order_).toBe(inferred ? undefined : 'DOUBLE');
+      const values = await sql(
+        id,
+        `SELECT max(${stem}) as w, max(${second}) as f, max(foo) as a, max(foo_2) as b FROM ijzp_q8t2_rows`,
+      );
+      expect(values.rows).toEqual([
+        inferred ? { w: '17', f: 'no', a: 'case', b: '8' } : { w: 17, f: 'no', a: 8, b: 'case' },
+      ]);
+    },
+  );
+
   const CDC_FIELDS = ['question', 'group', 'group_flag', '_1997_1999', '_2009_2011'];
   const CDC_TYPES = ['text', 'text', 'text', 'number', 'number'];
   const CDC_ROWS = [

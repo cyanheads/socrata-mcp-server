@@ -8,7 +8,11 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { AssetTypeSchema } from '@/mcp-server/asset-type-schema.js';
 import { cappedLimit } from '@/mcp-server/tools/capped-limit.js';
-import { inlineUpstream, upstreamBlockquote } from '@/mcp-server/tools/upstream-text.js';
+import {
+  escapeTableCell,
+  inlineUpstream,
+  upstreamBlockquote,
+} from '@/mcp-server/tools/upstream-text.js';
 import { getSocrataService } from '@/services/socrata/socrata-service.js';
 
 /** Results one call returns, bounding the response size. */
@@ -62,6 +66,10 @@ const DatasetResultSchema = z
       .describe('Portal page URL for this asset from Discovery permalink when valid HTTP(S).'),
     name: z.string().describe('Dataset display name.'),
     asset_type: AssetTypeSchema,
+    provenance: z
+      .string()
+      .optional()
+      .describe('Origin reported by the catalog, such as official or community.'),
     parent_dataset_ids: z
       .array(z.string())
       .optional()
@@ -73,7 +81,7 @@ const DatasetResultSchema = z
       .boolean()
       .optional()
       .describe(
-        "True when the Discovery catalog description is exactly 4,000 characters — Discovery's catalog truncation ceiling — so the description may be truncated; call socrata_get_dataset for the full text. Absent otherwise.",
+        'True for a 3,999- or 4,000-character Discovery description. The catalog may have cut the text at 4,000 characters and dropped a trailing space. Call socrata_get_dataset for the full text. Absent otherwise.',
       ),
     category: z.string().optional().describe('Domain category when available.'),
     tags: z.array(z.string()).describe('Associated tags.'),
@@ -83,6 +91,7 @@ const DatasetResultSchema = z
         'API field names — the identifiers SoQL takes in select/where/group/order (e.g. cuisine_description), not display labels. Computed-region system columns are dropped; empty when the catalog lists no field names. A catalog-listed subcolumn can be missing from the row endpoint, which drops it from a select without an error; confirm columns with socrata_get_dataset. No type info — call socrata_get_dataset for the typed schema.',
       ),
     license: z.string().optional().describe('Dataset license when available.'),
+    created_at: z.string().optional().describe('ISO 8601 asset creation time when available.'),
     data_updated_at: z
       .string()
       .optional()
@@ -94,7 +103,7 @@ const DatasetResultSchema = z
 export const findDatasets = tool('socrata_find_datasets', {
   title: 'Find Socrata Datasets',
   description:
-    'Search for datasets across Socrata-powered government open-data portals, or scope to one portal with the domain parameter. Unscoped searches query the US Discovery catalog only; pass domain to search European Socrata portals (e.g. opendata.rdw.nl, www.dati.lombardia.it). Returns dataset IDs, names, domains, update timestamps, and column_names — the API field names SoQL takes, not display labels. Use socrata_get_dataset to fetch the typed column schema before writing queries — column_names carry no type information.',
+    'Search Socrata government open-data portals. Without domain, searches official assets in the US Discovery catalog by default. Set provenance: "any" to include community assets. Pass domain to search a specific US or European portal (e.g. opendata.rdw.nl, www.dati.lombardia.it). Returns dataset IDs, names, domains, provenance, creation and update times, and column_names (SoQL field names). Use socrata_get_dataset for column types before writing queries.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: z
@@ -108,6 +117,12 @@ export const findDatasets = tool('socrata_find_datasets', {
       .optional()
       .describe(
         'Scope search to a single portal by bare hostname (e.g. data.seattle.gov, opendata.rdw.nl); URL forms like https://data.seattle.gov/ are accepted and reduced to the host. Omit to search the US Discovery catalog; pass domain to discover datasets on European Socrata portals. Required with categories or tags.',
+      ),
+    provenance: z
+      .enum(['official', 'community', 'any'])
+      .optional()
+      .describe(
+        'Filter assets by origin before pagination. Defaults to official without domain and any with domain.',
       ),
     categories: z
       .array(z.string())
@@ -174,7 +189,7 @@ export const findDatasets = tool('socrata_find_datasets', {
       .string()
       .optional()
       .describe(
-        'Guidance for this page. When limit was served below the requested value (the 100-result per-call cap or the 10,000-match window), names the served limit and where paging continues; when results are empty, echoes the filters and suggests how to broaden, or, when offset passed the last match, names the offset to page below. Absent otherwise.',
+        'Guidance on default official-only searches, page limits, offsets past the last match, or empty results. For unmatched category names this may include portal-wide category counts across all filters and provenances.',
       ),
   },
 
@@ -267,6 +282,7 @@ export const findDatasets = tool('socrata_find_datasets', {
         {
           ...(query ? { query } : {}),
           ...(domain ? { domain } : {}),
+          ...(input.provenance ? { provenance: input.provenance } : {}),
           ...(categories ? { categories } : {}),
           ...(tags ? { tags } : {}),
           ...(input.only ? { only: input.only } : {}),
@@ -315,6 +331,8 @@ export const findDatasets = tool('socrata_find_datasets', {
       const filtersApplied: string[] = [];
       if (query) filtersApplied.push(`query="${query}"`);
       if (domain) filtersApplied.push(`domain=${domain}`);
+      if (input.provenance && input.provenance !== 'any')
+        filtersApplied.push(`provenance=${input.provenance}`);
       if (categories) filtersApplied.push(`categories=${categories.join(',')}`);
       if (tags) filtersApplied.push(`tags=${tags.join(',')}`);
       // Only levers this call can pull: category and tag filters ride with a
@@ -336,6 +354,20 @@ export const findDatasets = tool('socrata_find_datasets', {
       notices.push(
         `No datasets matched${filtersApplied.length ? ` with ${escapeMarkdownInline(filtersApplied.join(', '))}` : ''}. ${advice}.${euNote}`,
       );
+      if (found.portalCategories) {
+        const counts = found.portalCategories.map(
+          ({ domain_category, count }) =>
+            `${domain_category === '' ? '""' : escapeTableCell(domain_category)} (${count})`,
+        );
+        notices.push(
+          `Discovery returned these portal-wide categories and counts across all filters and provenances: ${counts.join(', ')}.`,
+        );
+      }
+    }
+    if (!domain && !input.provenance) {
+      notices.push(
+        'Unscoped searches default to official assets. Set provenance: "any" to include community assets.',
+      );
     }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
@@ -346,6 +378,7 @@ export const findDatasets = tool('socrata_find_datasets', {
         ...(r.url ? { url: r.url } : {}),
         name: r.name,
         ...(r.assetType ? { asset_type: r.assetType } : {}),
+        ...(r.provenance ? { provenance: r.provenance } : {}),
         ...(r.parentDatasetIds ? { parent_dataset_ids: r.parentDatasetIds } : {}),
         ...(r.description ? { description: r.description } : {}),
         ...(r.descriptionMayBeTruncated ? { description_may_be_truncated: true } : {}),
@@ -353,6 +386,7 @@ export const findDatasets = tool('socrata_find_datasets', {
         tags: r.tags,
         column_names: r.columnNames,
         ...(r.license ? { license: r.license } : {}),
+        ...(r.createdAt ? { created_at: r.createdAt } : {}),
         ...(r.dataUpdatedAt ? { data_updated_at: r.dataUpdatedAt } : {}),
         ...(r.viewCount != null ? { view_count: r.viewCount } : {}),
       })),
@@ -375,6 +409,7 @@ export const findDatasets = tool('socrata_find_datasets', {
       const type =
         ds.asset_type != null ? ` | **Type:** ${escapeMarkdownInline(ds.asset_type)}` : '';
       lines.push(`**ID:** ${ds.dataset_id} | **Domain:** ${ds.domain}${type}`);
+      if (ds.provenance != null) lines.push(`**Provenance:** ${escapeTableCell(ds.provenance)}`);
       // Every parent structuredContent carries — a story lists up to 21.
       if (ds.parent_dataset_ids != null) {
         lines.push(`**Built on:** ${ds.parent_dataset_ids.join(', ')}`);
@@ -399,6 +434,7 @@ export const findDatasets = tool('socrata_find_datasets', {
           `**Columns (field names):** ${ds.column_names.map(escapeMarkdownInline).join(', ')}`,
         );
       }
+      if (ds.created_at != null) lines.push(`**Created:** ${ds.created_at}`);
       if (ds.data_updated_at != null) lines.push(`**Last updated:** ${ds.data_updated_at}`);
       if (ds.view_count != null) lines.push(`**Views:** ${ds.view_count}`);
       if (ds.license != null) lines.push(`**License:** ${escapeMarkdownInline(ds.license)}`);

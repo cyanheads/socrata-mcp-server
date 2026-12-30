@@ -20,7 +20,6 @@ import { contentText } from './content-text.js';
 import { readCodeEcho } from './read-code-echo.js';
 
 vi.mock('@/services/socrata/socrata-service.js', () => ({
-  COMPUTED_REGION_PREFIX: ':@computed_region_',
   getSocrataService: vi.fn(),
 }));
 
@@ -63,11 +62,13 @@ afterEach(() => {
 const UNIQUE_ORDER_PAGING =
   'Keep one unique order across offset pages (tie-break with :id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; restart at offset 0 if adding or changing order, and note live updates can still shift pages).';
 
+const SEARCH_ADVICE = `Search ($q) matches tokens, including some numeric values. Case variants and some word forms can match, but partial words, accents and inflections can change results. Common stop words may be ignored. Try alternate spellings separately, or replace search with a substring filter on a text field, e.g. where="caseless_contains(dba_name, 'mcdon')". This ignores case but still distinguishes accents.`;
+
 const LIMIT_PAGING_DESC =
   'Use with offset and one unique order for pagination (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages).';
 
 const LIMIT_SPILL_DESC =
-  'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
+  'When the server has a canvas and more rows match past a full page, up to stage_limit matching rows (default 50,000) starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
 
 /** The text of a `format()` result. */
 function formatText(output: Parameters<NonNullable<typeof queryDataset.format>>[0]): string {
@@ -401,6 +402,28 @@ describe('queryDataset', () => {
       },
     );
 
+    it.each(['mcdon', 'café', 'the', '2469629'])(
+      'explains token search and accent-sensitive substring alternatives for %s (#102)',
+      async (search) => {
+        emptyResult();
+        const result = await runToolContract(queryDataset, { ...BASE, search });
+        for (const surface of [
+          queryDataset.input.shape.search.description,
+          String((result.structuredContent as Record<string, unknown>).notice),
+          contentText(result),
+        ]) {
+          expect(surface).toMatch(/token/i);
+          expect(surface).toContain('partial words');
+          expect(surface).toContain('stop words');
+          expect(surface).toContain('numeric');
+          expect(surface).toContain('alternate spellings');
+          expect(surface).toContain('replace search');
+          expect(surface).toContain("caseless_contains(dba_name, 'mcdon')");
+          expect(surface).toContain('distinguishes accents');
+        }
+      },
+    );
+
     it('search alone echoes search and suggests broader terms or where without text-case advice', async () => {
       emptyResult();
       const result = await runToolContract(queryDataset, { ...BASE, search: 'nonexistentxyz' });
@@ -408,7 +431,7 @@ describe('queryDataset', () => {
       const text = contentText(result);
 
       expect(notice).toBe(
-        'No rows returned for dataset "43nn-pn8j" with search "nonexistentxyz". Try broader or alternate search terms, or use where for a field-specific filter.',
+        `No rows returned for dataset "43nn-pn8j" with search "nonexistentxyz". ${SEARCH_ADVICE}`,
       );
       expect(notice).not.toContain('Check field names');
       expect(notice).not.toContain('caseless_eq');
@@ -454,7 +477,7 @@ describe('queryDataset', () => {
       const text = contentText(result);
 
       expect(notice).toBe(
-        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'MANHATTAN\' and search "pizza". Test the filters separately, broaden where, or try broader search terms. If filtering a text column in where, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').',
+        `No rows returned for dataset "43nn-pn8j" with WHERE boro='MANHATTAN' and search "pizza". Test the filters separately, broaden where, or try broader search terms. If filtering a text column in where, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, 'value') or caseless_contains(col, 'value'). ${SEARCH_ADVICE}`,
       );
       expect(notice).not.toContain('having');
       expect(text).toContain(`> ${notice}`);
@@ -492,7 +515,7 @@ describe('queryDataset', () => {
       const text = contentText(result);
 
       expect(notice).toBe(
-        'No rows returned for dataset "43nn-pn8j" with search "pizza" and HAVING count(\\*) > 10. Test the filters separately, try broader search terms, or relax having.',
+        `No rows returned for dataset "43nn-pn8j" with search "pizza" and HAVING count(\\*) > 10. Test the filters separately, try broader search terms, or relax having. ${SEARCH_ADVICE}`,
       );
       expect(notice).not.toContain('caseless_eq');
       expect(notice).not.toContain('broaden where');
@@ -513,7 +536,7 @@ describe('queryDataset', () => {
       const text = contentText(result);
 
       expect(notice).toBe(
-        'No rows returned for dataset "43nn-pn8j" with WHERE boro=\'MANHATTAN\', search "pizza", and HAVING count(\\*) > 10. Test the filters separately, broaden where, try broader search terms, or relax having. If filtering a text column in where, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').',
+        `No rows returned for dataset "43nn-pn8j" with WHERE boro='MANHATTAN', search "pizza", and HAVING count(\\*) > 10. Test the filters separately, broaden where, try broader search terms, or relax having. If filtering a text column in where, = and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, 'value') or caseless_contains(col, 'value'). ${SEARCH_ADVICE}`,
       );
       expect(text).toContain(`> ${notice}`);
     });
@@ -546,7 +569,7 @@ describe('queryDataset', () => {
       const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
 
       expect(notice).toBe(
-        'No rows returned for dataset "43nn-pn8j" with search "bicycle". Try broader or alternate search terms, or use where for a field-specific filter.',
+        `No rows returned for dataset "43nn-pn8j" with search "bicycle". ${SEARCH_ADVICE}`,
       );
     });
 
@@ -561,7 +584,7 @@ describe('queryDataset', () => {
 
       expect(sc).not.toHaveProperty('total_count');
       expect(sc.notice).toBe(
-        'No rows returned for dataset "43nn-pn8j" with search "nonexistentxyz". Try broader or alternate search terms, or use where for a field-specific filter.',
+        `No rows returned for dataset "43nn-pn8j" with search "nonexistentxyz". ${SEARCH_ADVICE}`,
       );
     });
 
@@ -987,7 +1010,7 @@ describe('queryDataset', () => {
       const enrichment = getEnrichment(ctx);
       expect(enrichment).toMatchObject({ truncated: true, shown: 5, cap: 5 });
       expect(enrichment.notice).toBe(
-        `Rows filled the limit — more rows may match (exact count in total_count). Staged 40 rows as table "tazs_3rd5_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy stops at 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`,
+        `Rows filled the limit — more rows may match (exact count in total_count). Staged 40 rows as table "tazs_3rd5_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staging limit is 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`,
       );
       expect(String(enrichment.notice)).not.toContain('CANVAS_PROVIDER_TYPE');
     });
@@ -1061,6 +1084,29 @@ describe('queryDataset', () => {
       expect(getEnrichment(ctx).notice).toBe(
         `Rows filled the limit — more rows may match. The matching rows were not staged on the canvas. Page with offset or raise limit (max 5000). ${UNIQUE_ORDER_PAGING}`,
       );
+    });
+
+    it('passes cancellation into registration and releases a newly minted canvas when aborted', async () => {
+      fullPage(5);
+      const controller = new AbortController();
+      const ctx = createMockContext({ errors: queryDataset.errors, signal: controller.signal });
+      const drop = vi.fn().mockResolvedValue(true);
+      const registerTable = vi.fn((_name, _rows, { signal }) => {
+        controller.abort();
+        signal.throwIfAborted();
+      });
+      setCanvas({
+        acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas1234', isNew: true, registerTable }),
+        drop,
+      } as unknown as DataCanvas);
+      const input = queryDataset.input.parse({
+        dataset_id: 'tazs-3rd5',
+        limit: 5,
+        stage_limit: 300000,
+      });
+      await expect(queryDataset.handler(input, ctx)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(registerTable.mock.calls[0]?.[2].signal).toBe(ctx.signal);
+      expect(drop).toHaveBeenCalledWith('canvas1234', ctx);
     });
 
     it('when staging outlasts the deadline: the inline page stands and the notice names the faster query shapes (#51)', async () => {
@@ -1209,7 +1255,7 @@ describe('queryDataset', () => {
 
     it('tells callers in the description and the limit describe that a small limit still stages the copy', () => {
       expect(queryDataset.description).toContain(
-        'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.',
+        'When the server has a canvas and more rows match past a full page, up to stage_limit matching rows (default 50,000) starting at offset spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.',
       );
       expect(queryDataset.input.shape.limit.description).toContain(LIMIT_SPILL_DESC);
       expect(queryDataset.output.shape.table_name.description).toContain('socrata_dataframe_query');
@@ -1452,7 +1498,7 @@ describe('a limit above the 5,000-row per-call cap (#55)', () => {
       table_name: 'ijzp_q8t2_rows',
     });
     expect(sc.notice).toBe(
-      `The requested limit 8000 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 5000. Staged 12 rows as table "ijzp_q8t2_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staged copy stops at 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`,
+      `The requested limit 8000 was served as 5000: the per-call cap is 5000, and more rows may match (exact count in total_count). Continue with offset 5000. Staged 12 rows as table "ijzp_q8t2_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. The staging limit is 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`,
     );
   });
 
@@ -1656,7 +1702,7 @@ describe('table_name names the staged table (#58)', () => {
       tableName: 'ijzp_q8t2_rows',
       signal: expect.any(AbortSignal),
     });
-    const notice = `Rows filled the limit — more rows may match (exact count in total_count). Staged 441 rows as table "ijzp_q8t2_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Replaced table "ijzp_q8t2_rows" (previously 353 rows). The staged copy stops at 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`;
+    const notice = `Rows filled the limit — more rows may match (exact count in total_count). Staged 441 rows as table "ijzp_q8t2_rows" on canvas canvas1234: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Replaced table "ijzp_q8t2_rows" (previously 353 rows). The staging limit is 50,000 rows; page with offset for rows beyond it. ${UNIQUE_ORDER_PAGING}`;
     expect((result.structuredContent as Record<string, unknown>).notice).toBe(notice);
     expect(contentText(result)).toContain(`> ${notice}`);
   });

@@ -26,22 +26,28 @@ import {
   tableCell,
 } from '@/mcp-server/tools/upstream-text.js';
 import { getCanvas } from '@/services/canvas-accessor.js';
-import { COMPUTED_REGION_PREFIX, getSocrataService } from '@/services/socrata/socrata-service.js';
+import { getSocrataService } from '@/services/socrata/socrata-service.js';
 import type { ReferencedColumn } from '@/services/socrata/soql-columns.js';
-import type { QueryResult } from '@/services/socrata/types.js';
+import {
+  COMPUTED_REGION_PREFIX,
+  QUERY_LIMIT_CAP,
+  type QueryResult,
+} from '@/services/socrata/types.js';
 
-/**
- * Hard cap on rows staged onto a DataCanvas per spill. The inline response stays
- * bounded by the caller's `limit`; this is the `$limit` of the one SODA request
- * that stages the copy, so a match of millions stages a queryable subset rather
- * than an unbounded fetch. The canvas is honestly a bounded copy, not "the full
- * result set" when total_count exceeds this cap. Also the hard ceiling on
- * `limit` while clamping is on.
- */
-const CANVAS_SPILL_MAX_ROWS = 50_000;
+const INLINE_LIMIT_CEILING = 50_000;
+const DEFAULT_STAGE_LIMIT = 50_000;
+const MAX_STAGE_LIMIT = 300_000;
 
-/** Rows one call returns inline, bounding the response size. */
-const QUERY_LIMIT_CAP = 5_000;
+function rowQuantity(count: number): string {
+  return `${count.toLocaleString()} ${count === 1 ? 'row' : 'rows'}`;
+}
+
+/** Expand beyond the default only with a known page width. Sparse row keys undercount it. */
+function stagingLimit(requested: number, fieldCount: number | undefined): number {
+  const byWidth =
+    fieldCount === undefined ? DEFAULT_STAGE_LIMIT : Math.floor(2_000_000 / fieldCount);
+  return Math.min(requested, Math.max(DEFAULT_STAGE_LIMIT, byWidth));
+}
 
 /** How both `limit` modes state unique-order paging rules and the live-data caveat. */
 const LIMIT_PAGING =
@@ -49,7 +55,7 @@ const LIMIT_PAGING =
 
 /** When a spill fires, as both `limit` describes state it. */
 const LIMIT_SPILL =
-  'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
+  'When the server has a canvas and more rows match past a full page, up to stage_limit matching rows (default 50,000) starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
 
 /**
  * Paging stability guidance appended whenever a notice recommends `offset`
@@ -265,18 +271,22 @@ function buildStagingPlan(
 ): StagingPlan | undefined {
   if (staged.length === 0) return;
 
-  const originals = new Set<string>();
+  const observed = new Set<string>();
   for (const row of staged) {
     for (const key of Object.keys(row)) {
-      if (!key.startsWith(COMPUTED_REGION_PREFIX)) originals.add(key);
+      if (!key.startsWith(COMPUTED_REGION_PREFIX)) observed.add(key);
     }
   }
+  // SODA omits nulls. A different sort or offset must not let the first non-null
+  // value decide which colliding field gets the unsuffixed name.
+  const originals: string[] = [];
   if (fieldTypes) {
     for (const key of fieldTypes.keys()) {
-      if (!key.startsWith(':')) originals.add(key);
+      if (observed.delete(key) || !key.startsWith(':')) originals.push(key);
     }
   }
-  if (originals.size === 0) return;
+  for (const key of [...observed].sort()) originals.push(key);
+  if (originals.length === 0) return;
 
   // Pass 1: preserve usable original names (case-insensitively unique) first.
   const originalToCanvas = new Map<string, string>();
@@ -513,6 +523,8 @@ function soqlRecovery(data: Record<string, unknown>): Recovery | undefined {
   }
 }
 
+const SEARCH_ADVICE = `Search ($q) matches tokens, including some numeric values. Case variants and some word forms can match, but partial words, accents and inflections can change results. Common stop words may be ignored. Try alternate spellings separately, or replace search with a substring filter on a text field, e.g. where="caseless_contains(dba_name, 'mcdon')". This ignores case but still distinguishes accents.`;
+
 /** Conditional case-sensitivity guidance appended when a zero-row query filtered with `where`. */
 const TEXT_CASE_ADVICE =
   '= and contains() are case-sensitive: check stored values with select="col, count(*) as n" and group="col", or use caseless_eq(col, \'value\') or caseless_contains(col, \'value\').';
@@ -544,7 +556,7 @@ function zeroRowNotice(
       return `${lead} Broaden where to match more rows. If filtering a text column, ${TEXT_CASE_ADVICE}`;
     }
     if (search) {
-      return `${lead} Try broader or alternate search terms, or use where for a field-specific filter.`;
+      return `${lead} ${SEARCH_ADVICE}`;
     }
     return `${lead} Relax or remove having to inspect the aggregated results.`;
   }
@@ -554,7 +566,7 @@ function zeroRowNotice(
   if (search) actions.push('try broader search terms');
   if (having) actions.push('relax having');
   const textHint = where ? ` If filtering a text column in where, ${TEXT_CASE_ADVICE}` : '';
-  return `${lead} ${OR_LIST.format(actions)}.${textHint}`;
+  return `${lead} ${OR_LIST.format(actions)}.${textHint}${search ? ` ${SEARCH_ADVICE}` : ''}`;
 }
 
 /** Non-tabular asset types whose page URL, file download, or external links live on `socrata_get_dataset`. */
@@ -605,7 +617,7 @@ function parentsRecovery(datasetId: string, data: Record<string, unknown>): Reco
 
 export const queryDataset = tool('socrata_query_dataset', {
   title: 'Query Dataset',
-  description: `Execute a SoQL query against a dataset on any Socrata portal. Use search for full-text lookup, or combine select/where/group/having/order. Returns rows and the assembled SoQL string. Use the API field name (field_name from socrata_get_dataset, e.g. cuisine_description), never the display label. SODA 2.1 sends numbers as strings, so check data_type for WHERE quoting. Number columns use bare literals (year=2023), Text columns use single-quoted strings (year='2023'). ${DATE_RULE} ${FIXED_RULE} To enumerate distinct values, use select="col, count(*) as n" with group="col" and order="n DESC, col" (tie-breaking on the group column keeps offset pages stable). When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.`,
+  description: `Execute a SoQL query against a dataset on any Socrata portal. Use search for token-based lookup, or combine select/where/group/having/order. Returns rows and the assembled SoQL string. Use the API field name (field_name from socrata_get_dataset, e.g. cuisine_description), never the display label. SODA 2.1 sends numbers as strings, so check data_type for WHERE quoting. Number columns use bare literals (year=2023), Text columns use single-quoted strings (year='2023'). ${DATE_RULE} ${FIXED_RULE} To enumerate distinct values, use select="col, count(*) as n" with group="col" and order="n DESC, col" (tie-breaking on the group column keeps offset pages stable). When the server has a canvas and more rows match past a full page, up to stage_limit matching rows (default 50,000) starting at offset spill to a DataCanvas table whatever the limit: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query. Pass stage false to return the page alone, without staging.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     domain: z
@@ -617,12 +629,7 @@ export const queryDataset = tool('socrata_query_dataset', {
     dataset_id: DatasetIdSchema.describe(
       'Four-by-four dataset ID (e.g. kzjm-xkqj). IDs are portal-scoped: take it from socrata_find_datasets together with that result’s domain.',
     ),
-    search: z
-      .string()
-      .optional()
-      .describe(
-        'Full-text search across all text columns ($q). For field-specific filtering, use where instead.',
-      ),
+    search: z.string().optional().describe(SEARCH_ADVICE),
     select: z
       .string()
       .optional()
@@ -653,7 +660,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       ),
     limit: cappedLimit({
       cap: QUERY_LIMIT_CAP,
-      ceiling: CANVAS_SPILL_MAX_ROWS,
+      ceiling: INLINE_LIMIT_CEILING,
       defaultValue: 100,
       describe: (clamped) =>
         clamped
@@ -693,11 +700,20 @@ export const queryDataset = tool('socrata_query_dataset', {
       .describe(
         'Name for the canvas table a spill stages: letters, digits, and underscores, starting with a letter or underscore, 63 characters at most; lowercased, and not a SQL keyword such as select or order. System catalog names such as pg_tables or information_schema skip staging and return the page with a notice. Defaults to a name derived from dataset_id (ijzp_q8t2_rows). A spill under a name the canvas already holds replaces that table, so give each extract its own name, with the same canvas_id, to keep several on one canvas.',
       ),
+    stage_limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_STAGE_LIMIT)
+      .default(DEFAULT_STAGE_LIMIT)
+      .describe(
+        'Maximum rows to stage in one request starting at offset (1–300,000, default 50,000). Independent of the inline limit and unused when no spill occurs. Above 50,000, the maximum is 2,000,000 divided by the page field count, rounded down, with a floor of 50,000. Unknown width keeps the 50,000 cap. Check canvas_stage_limit and canvas_row_count for the effective limit and rows staged.',
+      ),
     stage: z
       .boolean()
       .default(true)
       .describe(
-        'Stage the matching rows on a canvas when more rows match past this page and the server has a canvas. Default true. Pass false to return the page alone, skipping the staging request; canvas_id and table_name then go unused.',
+        'Stage the matching rows on a canvas when more rows match past this page and the server has a canvas. Default true. Pass false to return the page alone, skipping the staging request; canvas_id, table_name and stage_limit then go unused.',
       ),
   }),
   output: z.object({
@@ -711,24 +727,33 @@ export const queryDataset = tool('socrata_query_dataset', {
       .number()
       .optional()
       .describe(
-        'Rows the query matches, in the same unit as rows: groups for a grouped query, distinct values for a distinct select. Counted when rows fill limit or a page past offset 0 comes back empty; present when the match holds more rows than this response. Absent otherwise, and when the count failed or ran past its 15-second bound.',
+        'Matching rows, groups or distinct values. Present when more rows match than this response contains and the total is known from a wider read or a recount. A full upstream page or an empty page past offset 0 triggers a recount bounded to 15 seconds.',
       ),
     assembled_query: z
       .string()
-      .describe('SoQL clauses assembled for this request — useful for learning the syntax.'),
+      .describe('SoQL clauses for the served page, even when a wider request supplied the rows.'),
     domain: z.string().describe('Portal hostname queried, normalized from the domain input.'),
     dataset_id: z.string().describe('Dataset ID queried.'),
     canvas_id: z
       .string()
       .optional()
       .describe(
-        'DataCanvas token when results spilled. Pass to socrata_dataframe_query to run SQL over the staged rows in table_name — a bounded copy starting at canvas_offset (up to 50,000 rows, reported in canvas_row_count), not the full set when canvas_offset is positive or total_count exceeds canvas_offset + canvas_row_count. Pass offset 0 to stage from the start, or page with offset using one unique order (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages) to reach rows beyond it.',
+        'DataCanvas token when results spilled. Pass to socrata_dataframe_query to run SQL over the staged rows in table_name — a bounded copy starting at canvas_offset (up to canvas_stage_limit rows, actual count in canvas_row_count), not the full set when canvas_offset is positive or total_count exceeds canvas_offset + canvas_row_count. Pass offset 0 to stage from the start, or page with offset using one unique order (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages) to reach rows beyond it.',
+      ),
+    canvas_stage_limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_STAGE_LIMIT)
+      .optional()
+      .describe(
+        'Effective row limit of the staging request after accounting for page width. Present only on a successful spill.',
       ),
     canvas_row_count: z
       .number()
       .optional()
       .describe(
-        'Rows staged onto the DataCanvas — a bounded copy starting at canvas_offset (capped at 50,000 rows from that offset). Fewer than total_count when canvas_offset is positive or remaining rows exceed the cap. Present only when canvas_id is.',
+        'Rows actually staged from canvas_offset, up to canvas_stage_limit. Coverage is unknown without total_count. Present only when canvas_id is.',
       ),
     canvas_offset: z
       .number()
@@ -837,7 +862,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       retryable: true,
       thrownBy: 'service',
       recovery:
-        'Make the query cheaper, then retry: a narrower where, a smaller limit, or no order (sorting a large dataset is slow).',
+        'Retry with a narrower where clause, or omit order if you do not need sorted results or stable pagination.',
     },
   ],
 
@@ -918,10 +943,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       throw err;
     }
 
-    // The recount (present when it ran and succeeded) settles what the page
-    // cannot: whether rows remain past it, and whether an empty page overshot
-    // the match. total_count is reported when the match holds more rows than
-    // this response.
+    // A wider read or recount can establish how many rows remain past the page.
     const { rowCount, totalCount } = qResult;
     const total = totalCount != null && totalCount > rowCount ? totalCount : undefined;
     // More rows match past this page: the count says so, or the page filled the served limit and no count was made.
@@ -959,6 +981,7 @@ export const queryDataset = tool('socrata_query_dataset', {
     // Why nothing was staged: a spill that failed, or a caller-named canvas or table the call made none of.
     let notStaged: string | undefined;
     const canvas = getCanvas();
+    const stageLimit = stagingLimit(input.stage_limit, qResult.fieldCount);
     // The canvas inputs stage: false leaves unused. Without a canvas, stage changes nothing.
     const unused =
       canvas && !input.stage
@@ -980,16 +1003,13 @@ export const queryDataset = tool('socrata_query_dataset', {
     } else if (canvas && truncated && input.stage) {
       let instance: Awaited<ReturnType<typeof canvas.acquire>> | undefined;
       try {
-        // Resolve a caller-supplied canvas_id before spending a 50,000-row fetch;
+        // Resolve a caller-supplied canvas_id before spending a staging fetch;
         // defer minting a fresh canvas until rows and stageable columns are ready
         // so a failed fetch or computed-region-only projection leaks no canvas.
         if (input.canvas_id) {
           instance = await canvas.acquire(input.canvas_id, ctx);
         }
-        // Stage the wider matching set, not just this page: one SODA request
-        // up to the safety cap, bounded by what is left of the call's
-        // deadline. The inline `rows` above stay bounded by the served limit; only
-        // this copy holds the wider set the canvas advertises.
+        // A single read avoids page drift under a non-unique order.
         const staged = await svc.fetchStagingRows(
           {
             domain: qResult.domain,
@@ -997,7 +1017,7 @@ export const queryDataset = tool('socrata_query_dataset', {
             ...clauses,
             offset: input.offset,
           },
-          CANVAS_SPILL_MAX_ROWS,
+          stageLimit,
           ctx,
         );
         if (staged.length === 0) {
@@ -1028,6 +1048,7 @@ export const queryDataset = tool('socrata_query_dataset', {
               : await instance.describe({ tableName, signal: ctx.signal });
             const registered = await instance.registerTable(tableName, plan.rows, {
               schema: plan.schema,
+              signal: ctx.signal,
             });
             spill = {
               canvasId: instance.canvasId,
@@ -1045,10 +1066,10 @@ export const queryDataset = tool('socrata_query_dataset', {
       } catch (err) {
         // Staging is best-effort: the inline page stands and the notice says
         // why nothing was staged. A cancelled call stays cancelled.
-        ctx.signal.throwIfAborted();
         if (instance?.isNew && typeof canvas.drop === 'function') {
           await canvas.drop(instance.canvasId, ctx).catch(() => {});
         }
+        ctx.signal.throwIfAborted();
         notStaged = notStagedNotice(err);
         ctx.log.warning('DataCanvas spillover failed', { error: String(err) });
       }
@@ -1089,15 +1110,20 @@ export const queryDataset = tool('socrata_query_dataset', {
       const typesNote = spill
         ? unresolvedTypesNotice(spill.unresolvedFieldTypes, spill.keptTextNumbers)
         : '';
+      const reduction =
+        stageLimit < input.stage_limit
+          ? ` Reduced stage_limit from ${input.stage_limit.toLocaleString()} to ${stageLimit.toLocaleString()} because ${qResult.fieldCount === undefined ? 'the page width is unknown' : `the page has ${qResult.fieldCount} fields`}.`
+          : '';
+      const coverage = total == null ? ' Coverage beyond the staged rows is unknown.' : '';
       const stagedBounds =
         spill && spill.offset > 0
-          ? `The staged copy starts at offset ${spill.offset} (excluding the ${spill.offset.toLocaleString()} earlier ${spill.offset === 1 ? 'row' : 'rows'}) and stops at ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows from that offset — rerun with offset 0 to stage from the start, or page with offset for rows beyond it.`
-          : `The staged copy stops at ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows; page with offset for rows beyond it.`;
+          ? `The staged copy starts at offset ${spill.offset} (excluding the ${spill.offset.toLocaleString()} earlier ${spill.offset === 1 ? 'row' : 'rows'}) and has a limit of ${rowQuantity(stageLimit)} from that offset — rerun with offset 0 to stage from the start, or page with offset for rows beyond it.`
+          : `The staging limit is ${rowQuantity(stageLimit)}; page with offset for rows beyond it.`;
       ctx.enrich.truncated({
         shown: rowCount,
         cap: limit,
         guidance: spill
-          ? `${more} Staged ${spill.rowCount.toLocaleString()} rows as table "${spill.tableName}" on canvas ${spill.canvasId}: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query.${replaced}${renamedNote}${typesNote} ${stagedBounds} ${UNIQUE_ORDER_PAGING}`
+          ? `${more} Staged ${rowQuantity(spill.rowCount)} as table "${spill.tableName}" on canvas ${spill.canvasId}: list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query.${replaced}${renamedNote}${typesNote}${reduction} ${stagedBounds}${coverage} ${UNIQUE_ORDER_PAGING}`
           : `${more}${notStaged ? ` ${notStaged}` : ''}${paging} ${UNIQUE_ORDER_PAGING}`,
       });
     } else if (notStaged) {
@@ -1114,6 +1140,7 @@ export const queryDataset = tool('socrata_query_dataset', {
       ...(spill
         ? {
             canvas_id: spill.canvasId,
+            canvas_stage_limit: stageLimit,
             canvas_row_count: spill.rowCount,
             canvas_offset: spill.offset,
             table_name: spill.tableName,
@@ -1138,14 +1165,18 @@ export const queryDataset = tool('socrata_query_dataset', {
     if (result.canvas_id) {
       const staged =
         result.canvas_row_count != null
-          ? `${result.canvas_row_count.toLocaleString()} rows staged`
+          ? `${rowQuantity(result.canvas_row_count)} staged`
           : 'rows staged';
       const table = result.table_name ? ` as table \`${result.table_name}\`` : '';
       const fromOffset = result.canvas_offset != null ? ` from offset ${result.canvas_offset}` : '';
+      const bound =
+        result.canvas_stage_limit == null
+          ? 'bounded copy'
+          : `bounded copy, up to ${rowQuantity(result.canvas_stage_limit)}`;
       const capNote =
         result.canvas_offset != null && result.canvas_offset > 0
-          ? `bounded copy, up to ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows from that offset — earlier rows excluded; rerun with offset 0 to stage from the start, or page with offset using one unique order for any beyond the cap`
-          : `bounded copy, up to ${CANVAS_SPILL_MAX_ROWS.toLocaleString()} rows; page with offset using one unique order for any beyond the cap`;
+          ? `${bound} from that offset — earlier rows excluded; rerun with offset 0 to stage from the start, or page with offset using one unique order for any beyond the cap`
+          : `${bound}; page with offset using one unique order for any beyond the cap`;
       lines.push(
         `**Canvas ID:** ${result.canvas_id} — ${staged}${table}${fromOffset}; list its columns with socrata_dataframe_describe, then run SQL with socrata_dataframe_query (${capNote})`,
       );

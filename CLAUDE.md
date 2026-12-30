@@ -267,8 +267,13 @@ src/
     canvas-accessor.ts                  # Module-level DataCanvas accessor, wired in setup()
     socrata/
       socrata-service.ts                # SODA 2.1 + Discovery API client (init/accessor pattern)
+      known-portals.ts                  # Curated domains, locations and Discovery catalog routing
+      discovery-result.ts               # Discovery result fields and description truncation
+      view-metadata.ts                  # Views metadata, attachments and row identifiers
+      upstream-values.ts                # Shared portal value and URL parsing
       types.ts                          # Domain types: DatasetMetadata, QueryResult, PortalEntry, etc.
   mcp-server/
+    portal-entry.ts                     # Common portal output for the tool and resource
     tools/definitions/
       find-datasets.tool.ts             # socrata_find_datasets
       get-dataset.tool.ts               # socrata_get_dataset

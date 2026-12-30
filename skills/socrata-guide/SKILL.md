@@ -4,7 +4,7 @@ description: Investigate civic data with socrata_* tools, check dataset coverage
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.0.5"
+  version: "1.0.6"
 ---
 
 ## Scope
@@ -17,19 +17,20 @@ Keep the portal and dataset identity from a discovery result together through an
 
 ## Gates
 
-- Before concluding that a jurisdiction has no data, search datasets beyond the curated portal list. An empty portal-name search establishes only that no entry in that list matched. Unscoped `socrata_find_datasets` searches query the US Discovery catalog only — pass `domain` to discover European Socrata portals (and any unlisted portal directly). Broaden restrictive category and tag filters before treating an empty dataset search as evidence of absence. Category and tag filters match one portal's own vocabulary, so they work only with `domain`; search across portals with `query`.
+- Before concluding that a jurisdiction has no data, try a city, state or country in `socrata_list_portals`, then search beyond the curated list. An empty portal search only rules out a match on that list. Unscoped `socrata_find_datasets` defaults to official US Discovery assets. Pass `provenance: "any"` to include community assets, or supply `domain` to search a known portal, including European and unlisted portals. Scoped searches include both by default. Check `provenance` before treating a saved view as official.
+- Category and tag filters use one portal’s vocabulary and require `domain`. When a category misses, retry a name from the notice with its punctuation intact. Its count covers the portal across filters. Broaden filters before drawing conclusions about absence.
 - Before filtering a category, inspect its actual values with a grouped count. A neighborhood, status, or agency name in the question need not match the dataset's vocabulary.
 - Before reporting a population total, distinguish approximate cached metadata counts, matching source rows, returned groups, and staged rows. A query's `total_count` counts what its rows count: matching source rows for a plain query, groups for a grouped query, distinct values for a distinct select. It is reported when more rows match than the response holds; a truncated response without one means the count failed, so more rows may match than it shows.
-- Before treating a canvas statistic as a whole-dataset statistic, establish that the staged copy covers the intended population. `canvas_offset` reports where the staged copy started (rerun with `offset` `0` to stage from the start when positive), and it stops at 50,000 matching result rows from that offset. Prefer upstream SoQL aggregation when the population exceeds the copy or its coverage is unknown.
-- Before writing DuckDB SQL against a staged table, check `canvas_renamed_columns` (or `socrata_dataframe_describe`) for any SODA columns renamed for DuckDB SQL (`group` → `group_`, `:id` → `_id`).
-- Before joining datasets, establish each table's record granularity, shared key meaning, time window, and units from metadata and observed values. Matching column names alone do not establish a valid join.
+- Before treating a canvas statistic as population-wide, check `canvas_offset`, `canvas_row_count` and `total_count`. Start at `offset: 0`. A spill copies at most 50,000 rows by default. Request up to 300,000 with `stage_limit` and project just the columns you need. A wide or unknown projection can reduce the effective `canvas_stage_limit`. If the count is unknown or the copy falls short, prefer an upstream SoQL aggregate.
+- Before writing DuckDB SQL against a staged table, check `canvas_renamed_columns` (or `socrata_dataframe_describe`) for any SODA columns renamed for DuckDB SQL (`group` → `group_`, `:id` → `_id`). Recheck the mapping after staging a different projection. Without column metadata, a field missing from every row can change which names collide.
+- Before joining datasets, check `row_label` for what one record represents and `row_identifier` for the field the publisher designates as a key. Either may be absent. Read any data dictionary in `attachments` to interpret codes and units. Verify granularity, shared key meaning and time coverage against observed values before joining.
 - Before staging another query into an existing canvas, account for replacement: a spill under a table name the canvas already holds replaces that table, including when the filter or offset changes. The default name derives from the dataset ID and omits the portal, so another spill of the same dataset, or the same dataset ID from another portal, collides. The response reports a replacement and the earlier row count; read it before relying on a table. Give each extract its own `table_name` with the same `canvas_id`, or use separate canvases; these tools cannot join across canvases. Pick a name such as `crimes_2024` that SQL can reference. A DuckDB catalog name such as `pg_tables` prevents staging even when the portal returns rows.
 
 ## Workflows
 
 ### Totals, distributions, and trends
 
-Check `attribution` and `attribution_link` for the publisher. Look in `custom_metadata` for a suggested citation, update schedule and coverage period. Each portal chooses its own labels. A refresh date alone cannot establish coverage. Check the earliest and latest observations and look for gaps before reporting a trend.
+Check `attribution` and `attribution_link` for the publisher. Look in `custom_metadata` for a suggested citation, update schedule and coverage period. Each portal chooses its own labels. `created_at` dates the asset. Neither creation nor a refresh date establishes coverage. Check the earliest and latest observations and look for gaps before reporting a trend.
 
 Resolve the dataset's time and category fields, check category values, then aggregate on the portal with SoQL to cover the matching population.
 
@@ -46,6 +47,8 @@ For multiple filtered extracts of one dataset, either stage a common source extr
 ### Empty results
 
 A successful zero-row query establishes only that its filters matched no returned rows. Text filters with `=` and `contains()` in `where` are case-sensitive — use `caseless_eq` or `caseless_contains` to match case-insensitively, or check stored values with a grouped count. Recheck vocabulary, time coverage, and filters before generalizing. A discovery miss or an API/domain failure is not a zero-row observation.
+
+`search` matches tokens, including some numeric values. Case and some word endings can vary. A prefix can miss, accents can change the matches, and common words can be ignored. Try alternate spellings separately. To match part of a word, replace `search` with a `where` filter such as `caseless_contains(dba_name, 'mcdon')` using a text field from the schema. This still distinguishes accents.
 
 ## References
 

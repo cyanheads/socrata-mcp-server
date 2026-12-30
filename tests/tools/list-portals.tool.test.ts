@@ -13,15 +13,31 @@ vi.mock('@/services/socrata/socrata-service.js', async (importOriginal) => ({
   getSocrataService: vi.fn(),
 }));
 
+import { KNOWN_PORTALS } from '@/services/socrata/known-portals.js';
 import { getSocrataService } from '@/services/socrata/socrata-service.js';
 
 const mockListPortals = vi.fn();
 const mockService = { listPortals: mockListPortals };
 
 const samplePortals = [
-  { domain: 'data.seattle.gov', organization: 'City of Seattle', datasetCount: 500 },
-  { domain: 'data.cityofnewyork.us', organization: 'City of New York', datasetCount: 2000 },
-  { domain: 'data.sf.gov', organization: 'City of San Francisco', datasetCount: 400 },
+  {
+    domain: 'data.seattle.gov',
+    organization: 'City of Seattle',
+    location: 'Seattle, Washington (WA), United States',
+    datasetCount: 500,
+  },
+  {
+    domain: 'data.cityofnewyork.us',
+    organization: 'City of New York',
+    location: 'New York City (NYC), New York (NY), United States',
+    datasetCount: 2000,
+  },
+  {
+    domain: 'data.sf.gov',
+    organization: 'City of San Francisco',
+    location: 'San Francisco (SF), California (CA), United States',
+    datasetCount: 400,
+  },
 ];
 
 beforeEach(() => {
@@ -31,6 +47,19 @@ beforeEach(() => {
 });
 
 describe('listPortals', () => {
+  it('preserves literal domain fragments and punctuation-only misses', async () => {
+    const result = await runToolContract(listPortals, { query: '.CITYOFNEWYORK.' });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 1,
+      portals: [{ domain: 'data.cityofnewyork.us' }],
+    });
+    expect(contentText(result)).toContain('data.cityofnewyork.us');
+    for (const query of ['???', '🗺️', '...', ',,']) {
+      const miss = await runToolContract(listPortals, { query });
+      expect(miss.structuredContent).toMatchObject({ totalCount: 0, portals: [] });
+    }
+  });
+
   it('renders Markdown query syntax as literal text in the empty-result notice', async () => {
     const ctx = createMockContext({ errors: listPortals.errors });
     await listPortals.handler(listPortals.input.parse({ query: '[x](https://example.com)' }), ctx);
@@ -54,6 +83,94 @@ describe('listPortals', () => {
       organization: 'City of Seattle',
       dataset_count: 500,
     });
+  });
+
+  it.each([
+    ['NYC', 'data.cityofnewyork.us'],
+    ['York City NEW', 'data.cityofnewyork.us'],
+    ['Seattle, WA', 'data.seattle.gov'],
+    ['Cálifornia  San\nFrancisco', 'data.sf.gov'],
+    ['WA data.seattle.gov', 'data.seattle.gov'],
+    ['Seattle, United States', 'data.seattle.gov'],
+  ])('matches %s across the domain, organization and location (#101)', async (query, domain) => {
+    const result = await runToolContract(listPortals, { query });
+    expect(result.structuredContent).toMatchObject({ totalCount: 1, portals: [{ domain }] });
+    expect(contentText(result)).toContain(domain);
+  });
+
+  it('renders location and filters before paging, requiring every word (#101)', async () => {
+    const result = await runToolContract(listPortals, {
+      query: 'United States',
+      limit: 1,
+      offset: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 3,
+      portals: [
+        {
+          domain: 'data.cityofnewyork.us',
+          location: 'New York City (NYC), New York (NY), United States',
+        },
+      ],
+    });
+    expect(contentText(result)).toContain('New York City (NYC), New York (NY), United States');
+    const miss = await runToolContract(listPortals, { query: 'New York Seattle' });
+    expect(miss.structuredContent).toMatchObject({ totalCount: 0, portals: [] });
+    expect(contentText(miss)).toContain('No portals matched');
+  });
+
+  it('prefers a direct place match over words split across unrelated names', async () => {
+    mockListPortals.mockResolvedValue([
+      ...samplePortals,
+      {
+        domain: 'data.buffalony.gov',
+        organization: 'City of Buffalo',
+        location: 'Buffalo, New York (NY), United States',
+        datasetCount: 1,
+      },
+    ]);
+    for (const query of ['New York City', 'City New York']) {
+      const result = await runToolContract(listPortals, { query });
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 1,
+        portals: [{ domain: 'data.cityofnewyork.us' }],
+      });
+    }
+  });
+
+  it.each(['USA', 'U.S.', 'US', 'U.S.A.'])('recognizes %s as United States', async (query) => {
+    const result = await runToolContract(listPortals, { query });
+    expect(result.structuredContent).toMatchObject({ totalCount: 3 });
+  });
+
+  it.each([
+    ['LA CA', ['data.lacity.org']],
+    ['New York State', ['data.ny.gov', 'health.data.ny.gov']],
+    ['United States of America CDC', ['data.cdc.gov']],
+    ['\u0300', []],
+    ['WA state', ['data.wa.gov']],
+    ['California county', ['data.sf.gov', 'data.sccgov.org']],
+    ['New York City', ['data.cityofnewyork.us']],
+    ['N.Y.C.', ['data.cityofnewyork.us']],
+    ['NYC NYC', ['data.cityofnewyork.us']],
+    ['IL Chicago', ['data.cityofchicago.org']],
+    ['City of Buffalo New York', ['data.buffalony.gov']],
+    ['data.wa.gov', ['data.wa.gov']],
+    ['WA data.wa.gov', ['data.wa.gov']],
+    ['Seattle OR', []],
+    ['España', ['analisi.transparenciacatalunya.cat']],
+    [
+      'Italia',
+      ['www.dati.lombardia.it', 'hub.dati.lombardia.it', 'www.dati.friuliveneziagiulia.it'],
+    ],
+  ] as const)('matches jurisdictions across fields for %s', async (query, expected) => {
+    mockListPortals.mockResolvedValue(KNOWN_PORTALS.map((p) => ({ ...p, datasetCount: 0 })));
+    const result = await runToolContract(listPortals, { query });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: expected.length,
+      portals: expected.map((domain) => ({ domain })),
+    });
+    for (const domain of expected) expect(contentText(result)).toContain(domain);
   });
 
   it('filters portals by query (case-insensitive)', async () => {
@@ -112,7 +229,7 @@ describe('listPortals', () => {
 
   it('handles portals with no organization (sparse payload)', async () => {
     mockListPortals.mockResolvedValue([
-      { domain: 'data.example.gov', datasetCount: 100 }, // no organization
+      { domain: 'data.example.gov', location: 'United States', datasetCount: 100 }, // no organization
     ]);
     const ctx = createMockContext({ errors: listPortals.errors });
     const input = listPortals.input.parse({});
@@ -142,8 +259,17 @@ describe('listPortals', () => {
   it('formats portals as a markdown table', () => {
     const output = {
       portals: [
-        { domain: 'data.seattle.gov', organization: 'City of Seattle', dataset_count: 500 },
-        { domain: 'data.sf.gov', dataset_count: 400 },
+        {
+          domain: 'data.seattle.gov',
+          organization: 'City of Seattle',
+          location: 'Seattle, Washington (WA), United States',
+          dataset_count: 500,
+        },
+        {
+          domain: 'data.sf.gov',
+          location: 'San Francisco (SF), California (CA), United States',
+          dataset_count: 400,
+        },
       ],
     };
     const blocks = listPortals.format!(output);
@@ -163,8 +289,13 @@ describe('listPortals', () => {
   it('renders 0 as a real count and null as unavailable in the table', () => {
     const output = {
       portals: [
-        { domain: 'data.seattle.gov', organization: 'City of Seattle', dataset_count: 0 },
-        { domain: 'data.gov', dataset_count: null },
+        {
+          domain: 'data.seattle.gov',
+          organization: 'City of Seattle',
+          location: 'Seattle, Washington (WA), United States',
+          dataset_count: 0,
+        },
+        { domain: 'data.gov', location: 'United States', dataset_count: null },
       ],
     };
     const blocks = listPortals.format!(output);
@@ -196,11 +327,17 @@ describe('listPortals', () => {
     const sixtyOne = Array.from({ length: 61 }, (_, i) => ({
       domain: `data.portal${i}.gov`,
       organization: `Portal ${i}`,
+      location: 'United States',
       datasetCount: i + 1,
     }));
     mockListPortals.mockResolvedValue(sixtyOne);
 
-    const page1 = await runToolContract(listPortals, {});
+    const all = await runToolContract(listPortals, {});
+    expect(all.structuredContent).toMatchObject({ totalCount: 61 });
+    expect(all.structuredContent).toHaveProperty('portals.length', 61);
+    expect(contentText(all)).toContain('data.portal60.gov');
+
+    const page1 = await runToolContract(listPortals, { limit: 50 });
     const sc1 = page1.structuredContent as { portals: { domain: string }[]; totalCount: number };
     expect(sc1.totalCount).toBe(61);
     expect(sc1.portals).toHaveLength(50);

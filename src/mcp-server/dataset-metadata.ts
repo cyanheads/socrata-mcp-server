@@ -39,6 +39,11 @@ export const DatasetMetadataSchema = z.object({
     .describe('Canonical portal page URL for this asset (https://<domain>/d/<canonical_id>).'),
   name: z.string().describe('Dataset display name.'),
   asset_type: AssetTypeSchema,
+  provenance: z
+    .string()
+    .optional()
+    .describe('Origin reported by the portal, such as official or community.'),
+  created_at: z.string().optional().describe('ISO 8601 asset creation time in UTC when available.'),
   file: z
     .object({
       url: z.string().describe('Direct download URL for the hosted file asset.'),
@@ -48,6 +53,17 @@ export const DatasetMetadataSchema = z.object({
     })
     .optional()
     .describe('Direct file download metadata when the asset is a hosted file. Absent otherwise.'),
+  attachments: z
+    .array(
+      z
+        .object({
+          url: z.string().describe('Direct download URL for this attachment.'),
+          name: z.string().optional().describe('Portal label or filename when available.'),
+        })
+        .describe('A supporting document attached to this asset.'),
+    )
+    .optional()
+    .describe('Data dictionaries and other attachments in portal order, separate from file.'),
   external_urls: z
     .array(z.string())
     .optional()
@@ -63,6 +79,14 @@ export const DatasetMetadataSchema = z.object({
   description: z.string().optional().describe('Dataset description when available.'),
   category: z.string().optional().describe('Domain category when available.'),
   tags: z.array(z.string()).describe('Associated tags.'),
+  row_label: z
+    .string()
+    .optional()
+    .describe('What one row represents according to the publisher, excluding the default “Row”.'),
+  row_identifier: z
+    .string()
+    .optional()
+    .describe('API field name of the column the publisher designated as the row identifier.'),
   row_count: z
     .number()
     .optional()
@@ -122,6 +146,8 @@ export function datasetMetadata(meta: DatasetMetadata) {
     ...(meta.url ? { url: meta.url } : {}),
     name: meta.name,
     ...(meta.assetType ? { asset_type: meta.assetType } : {}),
+    ...(meta.provenance ? { provenance: meta.provenance } : {}),
+    ...(meta.createdAt ? { created_at: meta.createdAt } : {}),
     ...(meta.file
       ? {
           file: {
@@ -132,11 +158,14 @@ export function datasetMetadata(meta: DatasetMetadata) {
           },
         }
       : {}),
+    ...(meta.attachments?.length ? { attachments: meta.attachments } : {}),
     ...(meta.externalUrls?.length ? { external_urls: meta.externalUrls } : {}),
     ...(meta.viewQuery ? { view_query: meta.viewQuery } : {}),
     ...(meta.description ? { description: meta.description } : {}),
     ...(meta.category ? { category: meta.category } : {}),
     tags: meta.tags,
+    ...(meta.rowLabel ? { row_label: meta.rowLabel } : {}),
+    ...(meta.rowIdentifier ? { row_identifier: meta.rowIdentifier } : {}),
     ...(meta.rowCount != null ? { row_count: meta.rowCount } : {}),
     ...(meta.rowCountSource ? { row_count_source: meta.rowCountSource } : {}),
     ...(meta.dataUpdatedAt ? { data_updated_at: meta.dataUpdatedAt } : {}),

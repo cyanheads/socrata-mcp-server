@@ -13,7 +13,7 @@ export const datasetResource = resource('socrata://datasets/{domain}/{datasetId}
   name: 'socrata-dataset',
   title: 'Socrata Dataset Metadata',
   description:
-    'Fetch full metadata and column schema for a Socrata dataset by stable URI. Same payload as socrata_get_dataset. The portal supplies the name, descriptions, attribution and custom metadata. URI format: socrata://datasets/{domain}/{datasetId} (e.g. socrata://datasets/data.seattle.gov/kzjm-xkqj).',
+    'Fetch full metadata and column schema for a Socrata dataset by stable URI. Same payload as socrata_get_dataset. The portal supplies the name, descriptions, row label and identifier, attachments, attribution and custom metadata. URI format: socrata://datasets/{domain}/{datasetId} (e.g. socrata://datasets/data.seattle.gov/kzjm-xkqj).',
   mimeType: 'application/json',
   params: z.object({
     domain: z

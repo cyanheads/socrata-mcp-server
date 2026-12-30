@@ -640,6 +640,212 @@ describe('getDataset url, file, and external_urls through the real service (#89)
       .filter((t) => t.type === 'link_open')
       .map((t) => t.attrGet('href'));
 
+  it('preserves update time independently of publication on a views record', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: '43nn-pn8j',
+        createdAt: 1406920259,
+        publicationDate: 1700000000,
+        rowsUpdatedAt: 1600000000,
+        provenance: 'official',
+      }),
+    );
+    const result = await runToolContract(getDataset, {
+      domain: 'data.cityofnewyork.us',
+      dataset_id: '43nn-pn8j',
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toHaveProperty('data_updated_at', '2020-09-13T12:26:40.000Z');
+    expect(contentText(result)).toContain('**Last updated:** 2020-09-13T12:26:40.000Z');
+    expect(contentText(result)).not.toContain('2023-11-14');
+    expect(result.structuredContent).toMatchObject({
+      created_at: '2014-08-01T19:10:59.000Z',
+      provenance: 'official',
+    });
+    expect(contentText(result)).toContain('**Created:** 2014-08-01T19:10:59.000Z');
+    expect(contentText(result)).toContain('**Provenance:** official');
+  });
+
+  it('keeps creation when the update is out of range', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({ id: 'rcm3-fn58', createdAt: 1406920259, rowsUpdatedAt: 1e20 }),
+    );
+    const result = await runToolContract(getDataset, {
+      domain: 'data.nola.gov',
+      dataset_id: 'rcm3-fn58',
+    });
+    expect(result.structuredContent).toHaveProperty('dataset_id', 'rcm3-fn58');
+    expect(result.structuredContent).toHaveProperty('created_at', '2014-08-01T19:10:59.000Z');
+    expect(result.structuredContent).not.toHaveProperty('data_updated_at');
+    expect(contentText(result)).not.toContain('**Last updated:**');
+  });
+
+  it.each([0, '0'] as const)(
+    'reports epoch creation (%j) without a last update',
+    async (createdAt) => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({ id: 'rcm3-fn58', createdAt, provenance: '*community*' }),
+      );
+      const result = await runToolContract(getDataset, {
+        domain: 'data.nola.gov',
+        dataset_id: 'rcm3-fn58',
+      });
+      expect(result.structuredContent).toMatchObject({
+        created_at: '1970-01-01T00:00:00.000Z',
+        provenance: '*community*',
+      });
+      expect(result.structuredContent).not.toHaveProperty('data_updated_at');
+      expect(contentText(result)).toContain('**Created:** 1970-01-01T00:00:00.000Z');
+      expect(contentText(result)).toContain('**Provenance:** \\*community\\*');
+      expect(contentText(result)).not.toContain('**Last updated:**');
+    },
+  );
+
+  it.each([null, undefined, '  ', 'invalid', '0x123', '0b101', '0o777', true, 1e20])(
+    'omits invalid creation %j and blank provenance without losing the record',
+    async (createdAt) => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          id: 'rcm3-fn58',
+          createdAt,
+          provenance: '  ',
+          publicationDate: 1700000000,
+        }),
+      );
+      const result = await runToolContract(getDataset, {
+        domain: 'data.nola.gov',
+        dataset_id: 'rcm3-fn58',
+      });
+      expect(result.structuredContent).toHaveProperty('dataset_id', 'rcm3-fn58');
+      expect(result.structuredContent).not.toHaveProperty('created_at');
+      expect(result.structuredContent).not.toHaveProperty('provenance');
+      expect(contentText(result)).not.toContain('**Created:**');
+      expect(contentText(result)).not.toContain('**Provenance:**');
+    },
+  );
+
+  it('keeps hosted files, link targets and display-name fallbacks independent on sparse views', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 't6tk-mr48',
+        assetType: 'href',
+        blobId: 'primary',
+        metadata: { accessPoints: { html: 'https://example.org/source' } },
+        columns: [{ name: 'Display only' }, { dataTypeName: 'point' }],
+      }),
+    );
+    const result = await runToolContract(getDataset, {
+      domain: 'data.nj.gov',
+      dataset_id: '5it6-gc2r',
+    });
+    expect(result.structuredContent).toMatchObject({
+      columns: [{ field_name: 'Display only' }, { field_name: 'point' }],
+      file: { url: 'https://data.nj.gov/api/views/t6tk-mr48/files/primary' },
+      external_urls: ['https://example.org/source'],
+    });
+    for (const key of ['attachments', 'row_label', 'row_identifier']) {
+      expect(result.structuredContent).not.toHaveProperty(key);
+    }
+    expect(linkHrefs(contentText(result))).toEqual([
+      'https://data.nj.gov/d/t6tk-mr48',
+      'https://data.nj.gov/api/views/t6tk-mr48/files/primary',
+      'https://example.org/source',
+    ]);
+  });
+
+  it.each(['.', '..', '\ud800'])(
+    'ignores a malformed file ID %j without losing the view',
+    async (blobId) => {
+      fetchSpy.mockResolvedValueOnce(Response.json({ id: 'aaaa-1111', blobId }));
+      const result = await runToolContract(getDataset, {
+        domain: 'data.nj.gov',
+        dataset_id: 'aaaa-1111',
+      });
+      expect(result.structuredContent).toHaveProperty('dataset_id', 'aaaa-1111');
+      expect(result.structuredContent).not.toHaveProperty('file');
+      expect(linkHrefs(contentText(result))).toEqual(['https://data.nj.gov/d/aaaa-1111']);
+    },
+  );
+
+  it('renders named and unnamed attachments in portal order alongside a hosted file', async () => {
+    const name = ' C:\\data\\[report](https://evil.test) *v1* &amp;\r\n.pdf ';
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 't6tk-mr48',
+        blobId: 'primary',
+        metadata: {
+          attachments: [
+            { assetId: 'a/b ?', blobId: 'ignored', name, filename: 'other' },
+            null,
+            { assetId: '', blobId: 'legacy#1', filename: 'Legacy' },
+            { assetId: 'unnamed' },
+          ],
+        },
+      }),
+    );
+    const result = await runToolContract(getDataset, {
+      domain: 'https://DATA.NJ.GOV/',
+      dataset_id: '5IT6-GC2R',
+    });
+    const urls = [
+      'https://data.nj.gov/api/views/t6tk-mr48/files/a%2Fb%20%3F',
+      'https://data.nj.gov/api/assets/legacy%231',
+      'https://data.nj.gov/api/views/t6tk-mr48/files/unnamed',
+    ];
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toHaveProperty('attachments', [
+      { name, url: urls[0] },
+      { name: 'Legacy', url: urls[1] },
+      { url: urls[2] },
+    ]);
+    const text = contentText(result);
+    expect(linkHrefs(text)).toEqual([
+      'https://data.nj.gov/d/t6tk-mr48',
+      'https://data.nj.gov/api/views/t6tk-mr48/files/primary',
+      ...urls,
+    ]);
+    const labels = md.parse(text, {}).flatMap((t) => {
+      const tokens = t.children ?? [];
+      if (tokens[0]?.type !== 'link_open') return [];
+      expect(tokens.at(-1)?.type).toBe('link_close');
+      return [
+        tokens
+          .slice(1, -1)
+          .map((part) => (part.type === 'hardbreak' ? '\n' : part.content))
+          .join(''),
+      ];
+    });
+    expect(labels).toEqual([name, 'Legacy', 'Download']);
+  });
+
+  it('reports portal row semantics without a row count and keeps Markdown inert', async () => {
+    const label = '[Visit](https://evil.test)\n# Heading';
+    const key = 'key_*|value';
+    fetchSpy.mockResolvedValueOnce(
+      Response.json({
+        id: 'erm2-nwe9',
+        rowIdentifierColumnId: 73,
+        metadata: { rowLabel: ` ${label} ` },
+        columns: [
+          { id: 42, fieldName: 'other' },
+          { id: 73, fieldName: key },
+        ],
+      }),
+    );
+    const result = await runToolContract(getDataset, {
+      domain: 'data.cityofnewyork.us',
+      dataset_id: 'erm2-nwe9',
+    });
+    expect(result.structuredContent).toMatchObject({ row_label: label, row_identifier: key });
+    expect(result.structuredContent).not.toHaveProperty('row_count');
+    const tokens = md.parse(contentText(result), {});
+    expect(tokens.filter((t) => t.type === 'fence').map((t) => JSON.parse(t.content))).toEqual([
+      { row_label: label, row_identifier: key },
+    ]);
+    expect(linkHrefs(contentText(result))).toEqual(['https://data.cityofnewyork.us/d/erm2-nwe9']);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('surfaces url and file download metadata on both surfaces for 7ruf-yihe in one request', async () => {
     fetchSpy.mockResolvedValue(
       Response.json({

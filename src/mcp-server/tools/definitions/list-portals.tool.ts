@@ -5,44 +5,82 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getSocrataService, KNOWN_PORTAL_COUNT } from '@/services/socrata/socrata-service.js';
+import { PortalEntrySchema, portalEntry } from '@/mcp-server/portal-entry.js';
+import { KNOWN_PORTAL_COUNT } from '@/services/socrata/known-portals.js';
+import { getSocrataService } from '@/services/socrata/socrata-service.js';
+import type { PortalEntry } from '@/services/socrata/types.js';
 
-const PortalEntrySchema = z
-  .object({
-    domain: z
-      .string()
-      .describe('Portal domain (e.g. data.seattle.gov). Pass to socrata_find_datasets.'),
-    organization: z
-      .string()
-      .optional()
-      .describe('Organization name when available (e.g. City of Seattle).'),
-    dataset_count: z
-      .number()
-      .nullable()
-      .describe(
-        'Approximate count of dataset-type assets on this portal from the Discovery API catalog (point-in-time, refreshed ~daily). 0 means the portal exposes no dataset assets to the catalog; null means the live count is temporarily unavailable.',
-      ),
-  })
-  .describe('A single Socrata portal.');
+function fold(text: string): string {
+  return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
+}
 
+/** Prefer a complete organization name to incidental matches across jurisdictions. */
+function matchingPortals(portals: PortalEntry[], query: string): PortalEntry[] {
+  const phrase = fold(query).replace(/\bunited states of america\b/gu, 'united states');
+  if (!phrase) return [];
+  const parts = phrase.match(/[^\s,]+/gu) ?? [query];
+  const terms = new Set(
+    parts.map((part) => {
+      // Strip periods in initialisms, never in domain fragments.
+      const word = /^(?:[a-z]\.)+[a-z]?$/u.test(part) ? part.replaceAll('.', '') : part;
+      return word === 'us' || word === 'usa' ? 'united states' : word;
+    }),
+  );
+  const keywords = [...terms];
+  const nameWords = keywords.filter((word) => word !== 'of');
+  const preferred: PortalEntry[] = [];
+  const matches: PortalEntry[] = [];
+  let named = false;
+  for (const portal of portals) {
+    const organization = fold(portal.organization ?? '');
+    const domain = fold(portal.domain);
+    const fields = [domain, organization];
+    if (portal.location) fields.push(fold(portal.location));
+    const words = new Set(fields.flatMap((field) => field.match(/[\p{L}\p{N}]+/gu) ?? []));
+    // A place code should not match part of "Hawaii", nor "state" the country name.
+    const literal =
+      !terms.has('united states') && (organization.includes(phrase) || domain.includes(phrase));
+    if (
+      !literal &&
+      !keywords.every((term) =>
+        term.length === 2 || term === 'state' || term === 'city' || term === 'county'
+          ? words.has(term)
+          : fields.some((field) => field.includes(term)),
+      )
+    )
+      continue;
+    matches.push(portal);
+    // "New York City" means the City of New York. Keep existing phrase matches as well.
+    const name = new Set(organization.split(/\s+/u).filter((word) => word !== 'of'));
+    const exact =
+      name.size > 1 && name.size === nameWords.length && nameWords.every((word) => name.has(word));
+    if (exact) named = true;
+    if (exact || literal) preferred.push(portal);
+  }
+  return named ? preferred : matches;
+}
+
+/** Search the curated catalog before paging. */
 export const listPortals = tool('socrata_list_portals', {
   title: 'List Socrata Portals',
-  description: `List known Socrata-powered government open-data portals with their domain, organization name, and approximate dataset count. The catalog is a curated list of ${KNOWN_PORTAL_COUNT} well-known portals; dataset counts are fetched from the Discovery API and cached for ~24 hours. Filtering is client-side substring match on the query parameter. Unlisted portals can still be searched directly by passing their domain to socrata_find_datasets. Use this first when you do not know which portal to target, then pass the domain to socrata_find_datasets.`,
+  description: `List known Socrata-powered government open-data portals by domain, organization and location. The catalog is a curated list of ${KNOWN_PORTAL_COUNT} well-known portals with approximate dataset counts from Discovery cached for ~24 hours. Use this first to find a portal, then pass its domain to socrata_find_datasets. Unlisted portals can still be searched directly by passing their domain to socrata_find_datasets.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: z
       .string()
       .optional()
       .describe(
-        'Keyword to filter portal names or organization names (case-insensitive substring match). Omit to list all portals.',
+        'Match words in any order across domain, organization and location, ignoring case and accents (e.g. NYC, Chicago Illinois or Italy). Prefers complete organization names. Use whole abbreviations such as WA or U.S. and substrings such as transport. Omit for all curated portals.',
       ),
     limit: z
       .number()
       .int()
       .min(1)
       .max(200)
-      .default(50)
-      .describe('Max portals to return (1–200). Default 50.'),
+      .default(KNOWN_PORTAL_COUNT)
+      .describe(
+        `Max portals to return (1–200). Defaults to the full curated list (${KNOWN_PORTAL_COUNT}).`,
+      ),
     offset: z.number().int().min(0).default(0).describe('Pagination offset. Default 0.'),
   }),
   output: z.object({
@@ -71,15 +109,8 @@ export const listPortals = tool('socrata_list_portals', {
     const svc = getSocrataService();
     let portals = await svc.listPortals(ctx);
 
-    // Client-side filtering — the domains endpoint has no server-side text filter.
-    const queryFilter = input.query?.trim() ? input.query.trim().toLowerCase() : undefined;
-    if (queryFilter) {
-      portals = portals.filter(
-        (p) =>
-          p.domain.toLowerCase().includes(queryFilter) ||
-          (p.organization?.toLowerCase().includes(queryFilter) ?? false),
-      );
-    }
+    const queryFilter = input.query?.trim();
+    if (queryFilter) portals = matchingPortals(portals, queryFilter);
 
     const totalCount = portals.length;
     const page = portals.slice(input.offset, input.offset + input.limit);
@@ -102,11 +133,7 @@ export const listPortals = tool('socrata_list_portals', {
     }
 
     return {
-      portals: page.map((p) => ({
-        domain: p.domain,
-        ...(p.organization ? { organization: p.organization } : {}),
-        dataset_count: p.datasetCount,
-      })),
+      portals: page.map(portalEntry),
     };
   },
 
@@ -117,13 +144,13 @@ export const listPortals = tool('socrata_list_portals', {
       return [{ type: 'text', text: lines.join('\n') }];
     }
 
-    lines.push('| Domain | Organization | Datasets (approx.) |');
-    lines.push('|:-------|:-------------|:-------------------|');
+    lines.push('| Domain | Organization | Datasets (approx.) | Location |');
+    lines.push('|:-------|:-------------|:-------------------|:---------|');
     for (const p of result.portals) {
       // 0 is a real count (portal exposes no dataset assets); only null renders
       // as unavailable.
       const count = p.dataset_count != null ? p.dataset_count.toLocaleString() : 'unavailable';
-      lines.push(`| ${p.domain} | ${p.organization ?? '—'} | ${count} |`);
+      lines.push(`| ${p.domain} | ${p.organization ?? '—'} | ${count} | ${p.location} |`);
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

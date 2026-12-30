@@ -1,6 +1,6 @@
 # socrata-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 15:56:58
+Generated on: 2026-12-30 03:35:03
 
 ```text
 socrata-mcp-server/
@@ -173,12 +173,17 @@ socrata-mcp-server/
 │   │   │   └── upstream-text.ts
 │   │   ├── asset-type-schema.ts
 │   │   ├── dataset-id-schema.ts
-│   │   └── dataset-metadata.ts
+│   │   ├── dataset-metadata.ts
+│   │   └── portal-entry.ts
 │   ├── services/
 │   │   ├── socrata/
+│   │   │   ├── discovery-result.ts
+│   │   │   ├── known-portals.ts
 │   │   │   ├── socrata-service.ts
 │   │   │   ├── soql-columns.ts
-│   │   │   └── types.ts
+│   │   │   ├── types.ts
+│   │   │   ├── upstream-values.ts
+│   │   │   └── view-metadata.ts
 │   │   └── canvas-accessor.ts
 │   └── index.ts
 ├── tests/

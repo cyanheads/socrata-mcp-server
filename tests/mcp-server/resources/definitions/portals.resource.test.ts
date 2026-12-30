@@ -4,6 +4,7 @@
  */
 
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { portalsResource } from '@/mcp-server/resources/definitions/portals.resource.js';
 
@@ -18,9 +19,24 @@ const mockListPortals = vi.fn();
 const mockService = { listPortals: mockListPortals };
 
 const samplePortals = [
-  { domain: 'data.seattle.gov', organization: 'City of Seattle', datasetCount: 500 },
-  { domain: 'data.cityofnewyork.us', organization: 'City of New York', datasetCount: 2000 },
-  { domain: 'data.sf.gov', organization: 'City and County of San Francisco', datasetCount: 400 },
+  {
+    domain: 'data.seattle.gov',
+    organization: 'City of Seattle',
+    location: 'Seattle, Washington (WA), United States',
+    datasetCount: 500,
+  },
+  {
+    domain: 'data.cityofnewyork.us',
+    organization: 'City of New York',
+    location: 'New York City (NYC), New York (NY), United States',
+    datasetCount: 2000,
+  },
+  {
+    domain: 'data.sf.gov',
+    organization: 'City and County of San Francisco',
+    location: 'San Francisco (SF), California (CA), United States',
+    datasetCount: 400,
+  },
 ];
 
 beforeEach(() => {
@@ -39,6 +55,9 @@ describe('portalsResource', () => {
       expect(result.portals).toBeInstanceOf(Array);
       expect(result.portals.length).toBeGreaterThan(0);
       expect(result.total_count).toBe(3);
+      expect(result.portals[0]).toMatchObject({
+        location: 'Seattle, Washington (WA), United States',
+      });
       for (const p of result.portals) {
         expect(p).toHaveProperty('domain');
         expect(p).toHaveProperty('dataset_count');
@@ -81,6 +100,18 @@ describe('portalsResource', () => {
       expect(result.total_count).toBe(0);
     });
 
+    it('returns every curated portal from the static URI without a cursor', async () => {
+      const rows = Array.from({ length: 61 }, (_, i) => ({
+        domain: `data.portal${i}.gov`,
+        location: 'United States',
+        datasetCount: null,
+      }));
+      mockListPortals.mockResolvedValue(rows);
+      const result = await portalsResource.handler({}, createMockContext());
+      expect(result.portals.map((p) => p.domain)).toEqual(rows.map((p) => p.domain));
+      expect(result.next_cursor).toBeUndefined();
+    });
+
     it('includes next_cursor when there are more pages', async () => {
       // Populate more than 50 entries to trigger pagination.
       const manyPortals = Array.from({ length: 60 }, (_, i) => ({
@@ -91,11 +122,12 @@ describe('portalsResource', () => {
       mockListPortals.mockResolvedValue(manyPortals);
 
       const ctx = createMockContext();
-      const params = portalsResource.params!.parse({});
+      const params = portalsResource.params!.parse({
+        cursor: encodeCursor({ offset: 0, limit: 50 }),
+      });
       const result = await portalsResource.handler(params, ctx);
 
-      // Default page size is 50 — 60 entries means there is a next page.
-      expect(result.portals.length).toBeLessThanOrEqual(50);
+      expect(result.portals).toHaveLength(50);
       expect(result.total_count).toBe(60);
       expect(result.next_cursor).toBeDefined();
     });
@@ -112,7 +144,10 @@ describe('portalsResource', () => {
       const ctx = createMockContext();
 
       // First page — capture cursor.
-      const firstPage = await portalsResource.handler(portalsResource.params!.parse({}), ctx);
+      const firstPage = await portalsResource.handler(
+        { cursor: encodeCursor({ offset: 0, limit: 50 }) },
+        ctx,
+      );
       const cursor = firstPage.next_cursor;
       expect(cursor).toBeDefined();
 
@@ -166,7 +201,10 @@ describe('portalsResource', () => {
       mockListPortals.mockResolvedValue(sixtyOne);
       const ctx = createMockContext();
 
-      const page1 = await portalsResource.handler(portalsResource.params!.parse({}), ctx);
+      const page1 = await portalsResource.handler(
+        { cursor: encodeCursor({ offset: 0, limit: 50 }) },
+        ctx,
+      );
       expect(page1.total_count).toBe(61);
       expect(page1.portals).toHaveLength(50);
       expect(page1.next_cursor).toBeDefined();

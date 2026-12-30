@@ -20,7 +20,7 @@ const QUERY_PAGING =
   'Use with offset and one unique order for pagination (:id for plain rows where available, all grouping expressions for grouped queries, or all distinct projected values for SELECT DISTINCT; live updates can still shift pages).';
 
 const QUERY_SPILL =
-  'When the server has a canvas and more rows match past a full page, up to 50,000 matching rows starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
+  'When the server has a canvas and more rows match past a full page, up to stage_limit matching rows (default 50,000) starting at offset are staged on it whatever the limit — pass offset 0 to stage from the start, a small limit (e.g. 10) to stage a large match without a large inline page, or stage false to return the page without staging.';
 
 type AnyTool = { input: z.ZodObject; name: string };
 
@@ -121,6 +121,27 @@ afterEach(() => {
 });
 
 describe('limit schema with SOCRATA_CLAMP_LIMITS parsed in setup()', () => {
+  it.each(['true', 'false'])(
+    'keeps stage_limit independent of inline clamping (%s)',
+    async (flag) => {
+      stubServerEnv(flag);
+      const { queryDataset } = await import('@/mcp-server/tools/definitions/query-dataset.tool.js');
+      await runSetup();
+      const base = { dataset_id: 'ijzp-q8t2' };
+      const schema = z.toJSONSchema(queryDataset.input, { io: 'input' });
+      expect(schema.properties?.stage_limit).toMatchObject({
+        type: 'integer',
+        minimum: 1,
+        maximum: 300000,
+        default: 50000,
+      });
+      expect(queryDataset.input.parse(base).stage_limit).toBe(50000);
+      for (const stage_limit of [0, 1.5, 300001]) {
+        expect(queryDataset.input.safeParse({ ...base, stage_limit }).success).toBe(false);
+      }
+    },
+  );
+
   it.each(LIMITS)(
     '$tool advertises the 0.6.0 limit schema with no server variable set',
     async ({ load, clamped }) => {
