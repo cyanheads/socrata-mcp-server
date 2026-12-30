@@ -164,7 +164,7 @@ All resource data is also reachable via tools. Use the corresponding tool for ag
 
 ### `socrata://portals` <sub>resource</sub>
 
-- One read returns all 61 curated portals (53 indexed in the US catalog and 8 in Europe). For filtered or paged results, use `socrata_list_portals`.
+- One read returns all 61 curated portals (53 indexed in the US catalog and 8 in the European catalog). For filtered or paged results, use `socrata_list_portals`.
 - Returns domain, organization name, location, and approximate dataset count from each portal's Discovery catalog (`0` = no dataset assets, `null` = temporarily unavailable; a count the 50-second call deadline cuts off keeps its last known value, or is `null` when it has none), cached ~24 hours
 - Pass `domain` to `socrata_find_datasets` to scope a search to one portal; unlisted portals can also be searched directly by `domain`
 
@@ -230,7 +230,7 @@ The server reads Socrata settings from `src/config/server-config.ts` at startup.
 | Variable | Description | Default |
 |:---|:---|:---|
 | `SOCRATA_APP_TOKEN` | Socrata app token (X-App-Token header). Without a token, requests share a throttled pool per source IP. | — |
-| `SOCRATA_DEFAULT_DOMAIN` | Default portal domain when `domain` is omitted from tool calls. | `data.seattle.gov` |
+| `SOCRATA_DEFAULT_DOMAIN` | Default domain for `socrata_get_dataset` and `socrata_query_dataset`. | `data.seattle.gov` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | Port for HTTP server. | `3010` |
 | `MCP_SESSION_MODE` | Session handling: `stateful`, `stateless`, or `auto` (schema default `auto` resolves to stateful). This server sets it explicitly to stateless. | `stateless` |
